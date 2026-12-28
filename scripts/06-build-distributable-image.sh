@@ -73,10 +73,11 @@ chmod +x "$MNT"/usr/local/bin/* "$MNT"/usr/local/sbin/* 2>/dev/null || true
 
 # Stage open-source Win4Wine + LGPL Wine + w4w + prebuilt open-source .local/bridge (ZERO Microsoft files!)
 STAGE="$MNT/opt/rgds-xp"
-mkdir -p "$STAGE/win4wine/.local/bin" "$STAGE/win4wine/.local/wine-install"
+mkdir -p "$STAGE/win4wine"
 cp -f "$BOX64_DEB" "$STAGE/box64-generic-arm.deb"
-rsync -a --delete --exclude='.git' --exclude='.local/assets' --exclude='.local/shared' --exclude='.local/shells' \
+rsync -a --delete --exclude='.git' --exclude='.local' \
     "$WIN4WINE_SRC/" "$STAGE/win4wine/"
+mkdir -p "$STAGE/win4wine/.local/bin" "$STAGE/win4wine/.local/wine-install"
 cp -f "$W4W_BIN" "$STAGE/win4wine/.local/bin/w4w"
 chmod 755 "$STAGE/win4wine/.local/bin/w4w"
 rsync -a --delete "$WINE_CACHE/" "$STAGE/win4wine/.local/wine-install/"
@@ -187,9 +188,14 @@ mount "${LOOP_DEV}p2" "$MNT"
 mount "${LOOP_DEV}p1" "$MNT/boot"
 
 BAD=0
-# 1. Zero Microsoft ISOs or extracted XP binaries
-if find "$MNT" -iname "*.iso" -o -iname "ntoskrnl.exe" -o -iname "winntbbu.dll" -o -iname "title.wma" -o -iname "xp-explorer.exe" | grep -q .; then
+# 1. Zero Microsoft ISOs or extracted XP binaries (excluding upstream LGPL Wine stubs in wine-install/)
+if find "$MNT" -path "$MNT/opt/rgds-xp/win4wine/.local/wine-install" -prune -o \
+    \( -iname "*.iso" -o -iname "ntoskrnl.exe" -o -iname "winntbbu.dll" -o -iname "title.wma" -o -iname "xp-explorer.exe" \) -print | grep -q .; then
     echo "AUDIT FAIL: Microsoft files found inside distributable image!" >&2
+    BAD=1
+fi
+if [ -d "$MNT/opt/rgds-xp/win4wine/.local/assets" ] || [ -d "$MNT/opt/rgds-xp/win4wine/.local/shared" ] || [ -d "$MNT/opt/rgds-xp/win4wine/.local/shells" ]; then
+    echo "AUDIT FAIL: Pre-extracted XP prefix/assets found inside image!" >&2
     BAD=1
 fi
 # 2. Zero proprietary DraStic binaries
