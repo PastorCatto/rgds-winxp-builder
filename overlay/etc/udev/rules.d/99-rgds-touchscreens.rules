@@ -1,0 +1,15 @@
+# Anbernic RG DS independent dual-touchscreen udev rules
+# Verified from rk3568-anbernic-rg-ds.dtb (Armbian 26.11.3 / Linux 7.3.6):
+#   - TOP screen    (dsi@fe070000, DSI-2, anbernic,rg-ds-display-top):
+#       touch1 @ i2c@fe5c0000/touchscreen@14 (goodix,gt911, 640x480, inverted-x/y in DTB)
+#   - BOTTOM screen (dsi@fe060000, DSI-1, anbernic,rg-ds-display-bottom):
+#       touch0 @ i2c@fe5e0000/touchscreen@14 (goodix,gt911, 640x480)
+#
+# Creates deterministic symlinks so X11 (xinput map-to-output) binds each panel 1:1
+# to its exact RandR output without double-scaling LIBINPUT_CALIBRATION_MATRIX.
+
+SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_TOUCHSCREEN}=="1", ENV{ID_PATH}=="*fe5c0000.i2c*", \
+    SYMLINK+="input/rgds-touch-top"
+
+SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_TOUCHSCREEN}=="1", ENV{ID_PATH}=="*fe5e0000.i2c*", \
+    SYMLINK+="input/rgds-touch-bottom"

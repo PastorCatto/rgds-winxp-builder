@@ -1,0 +1,525 @@
+#!/usr/bin/env python3
+"""
+RG DS Bottom-Screen On-Screen Keyboard + Relative Trackpad (640x480 @ 0,480).
+
+- Pure X11 + XTest via ctypes (zero GTK/Qt bloat, ~10 MB RAM, works both in
+  LightDM greeter and inside the live Windows XP X11 session).
+- Override-redirect window: NEVER steals keyboard focus from the XP Welcome
+  screen password box or from LXTerminal / Notepad / Wine apps!
+- Top strip: Relative Trackpad (drag to move cursor onto the top screen, tap to
+  left-click) + dedicated Left Click & Right Click buttons.
+- Bottom area: Full Windows XP-styled finger-friendly QWERTY keyboard.
+"""
+import ctypes
+import ctypes.util
+import sys
+import time
+
+# X11 constants
+CWOverrideRedirect = 1 << 9
+CWBackPixel = 1 << 1
+CWEventMask = 1 << 11
+ExposureMask = 1 << 15
+ButtonPressMask = 1 << 2
+ButtonReleaseMask = 1 << 3
+PointerMotionMask = 1 << 6
+Button1MotionMask = 1 << 8
+
+Expose = 12
+ButtonPress = 4
+ButtonRelease = 5
+MotionNotify = 6
+
+WIN_X, WIN_Y, WIN_W, WIN_H = 0, 480, 640, 480
+
+# Colors (RGB 24-bit TrueColor)
+COL_BG = 0xECE9D8          # Classic XP Luna beige-gray
+COL_TITLE = 0x0A246A       # Classic XP titlebar blue
+COL_TITLE_TXT = 0xFFFFFF
+COL_PAD_BG = 0x223042      # Trackpad surface
+COL_PAD_BORDER = 0x7F9DB9
+COL_KEY = 0xF5F4EE
+COL_KEY_ACTIVE = 0x316AC5  # XP selection blue
+COL_KEY_MOD = 0xDFDCD0
+COL_KEY_TXT = 0x111111
+COL_KEY_TXT_ACT = 0xFFFFFF
+COL_HILITE = 0xFFFFFF
+COL_SHADOW = 0x808080
+COL_DARK = 0x404040
+
+# Keyboard layout: list of rows, each item = (normal_label, shifted_label, x11_keysym_name, width_units, is_mod)
+ROWS = [
+    [
+        ("`", "~", "grave", 1.0, False),
+        ("1", "!", "1", 1.0, False),
+        ("2", "@", "2", 1.0, False),
+        ("3", "#", "3", 1.0, False),
+        ("4", "$", "4", 1.0, False),
+        ("5", "%", "5", 1.0, False),
+        ("6", "^", "6", 1.0, False),
+        ("7", "&", "7", 1.0, False),
+        ("8", "*", "8", 1.0, False),
+        ("9", "(", "9", 1.0, False),
+        ("0", ")", "0", 1.0, False),
+        ("-", "_", "minus", 1.0, False),
+        ("=", "+", "equal", 1.0, False),
+        ("Bksp", "Bksp", "BackSpace", 1.8, True),
+    ],
+    [
+        ("Tab", "Tab", "Tab", 1.3, True),
+        ("q", "Q", "q", 1.0, False),
+        ("w", "W", "w", 1.0, False),
+        ("e", "E", "e", 1.0, False),
+        ("r", "R", "r", 1.0, False),
+        ("t", "T", "t", 1.0, False),
+        ("y", "Y", "y", 1.0, False),
+        ("u", "U", "u", 1.0, False),
+        ("i", "I", "i", 1.0, False),
+        ("o", "O", "o", 1.0, False),
+        ("p", "P", "p", 1.0, False),
+        ("[", "{", "bracketleft", 1.0, False),
+        ("]", "}", "bracketright", 1.0, False),
+        ("\\", "|", "backslash", 1.5, False),
+    ],
+    [
+        ("Caps", "CAPS", "Caps_Lock", 1.6, True),
+        ("a", "A", "a", 1.0, False),
+        ("s", "S", "s", 1.0, False),
+        ("d", "D", "d", 1.0, False),
+        ("f", "F", "f", 1.0, False),
+        ("g", "G", "g", 1.0, False),
+        ("h", "H", "h", 1.0, False),
+        ("j", "J", "j", 1.0, False),
+        ("k", "K", "k", 1.0, False),
+        ("l", "L", "l", 1.0, False),
+        (";", ":", "semicolon", 1.0, False),
+        ("'", "\"", "apostrophe", 1.0, False),
+        ("Enter", "Enter", "Return", 2.2, True),
+    ],
+    [
+        ("Shift", "SHIFT", "Shift_L", 2.0, True),
+        ("z", "Z", "z", 1.0, False),
+        ("x", "X", "x", 1.0, False),
+        ("c", "C", "c", 1.0, False),
+        ("v", "V", "v", 1.0, False),
+        ("b", "B", "b", 1.0, False),
+        ("n", "N", "n", 1.0, False),
+        ("m", "M", "m", 1.0, False),
+        (",", "<", "comma", 1.0, False),
+        (".", ">", "period", 1.0, False),
+        ("/", "?", "slash", 1.0, False),
+        ("Up", "Up", "Up", 1.1, True),
+        ("Del", "Del", "Delete", 1.7, True),
+    ],
+    [
+        ("Esc", "Esc", "Escape", 1.3, True),
+        ("Ctrl", "CTRL", "Control_L", 1.4, True),
+        ("Win", "Win", "Super_L", 1.3, True),
+        ("Alt", "ALT", "Alt_L", 1.3, True),
+        ("Space", "Space", "space", 5.2, False),
+        ("Lt", "Lt", "Left", 1.4, True),
+        ("Dn", "Dn", "Down", 1.4, True),
+        ("Rt", "Rt", "Right", 1.5, True),
+    ],
+]
+
+
+class XSetWindowAttributes(ctypes.Structure):
+    _fields_ = [
+        ("background_pixmap", ctypes.c_ulong),
+        ("background_pixel", ctypes.c_ulong),
+        ("border_pixmap", ctypes.c_ulong),
+        ("border_pixel", ctypes.c_ulong),
+        ("bit_gravity", ctypes.c_int),
+        ("win_gravity", ctypes.c_int),
+        ("backing_store", ctypes.c_int),
+        ("backing_planes", ctypes.c_ulong),
+        ("backing_pixel", ctypes.c_ulong),
+        ("save_under", ctypes.c_int),
+        ("event_mask", ctypes.c_long),
+        ("do_not_propagate_mask", ctypes.c_long),
+        ("override_redirect", ctypes.c_int),
+        ("colormap", ctypes.c_ulong),
+        ("cursor", ctypes.c_ulong),
+    ]
+
+
+class XButtonEvent(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("serial", ctypes.c_ulong),
+        ("send_event", ctypes.c_int),
+        ("display", ctypes.c_void_p),
+        ("window", ctypes.c_ulong),
+        ("root", ctypes.c_ulong),
+        ("subwindow", ctypes.c_ulong),
+        ("time", ctypes.c_ulong),
+        ("x", ctypes.c_int),
+        ("y", ctypes.c_int),
+        ("x_root", ctypes.c_int),
+        ("y_root", ctypes.c_int),
+        ("state", ctypes.c_uint),
+        ("button", ctypes.c_uint),
+        ("same_screen", ctypes.c_int),
+    ]
+
+
+class XMotionEvent(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("serial", ctypes.c_ulong),
+        ("send_event", ctypes.c_int),
+        ("display", ctypes.c_void_p),
+        ("window", ctypes.c_ulong),
+        ("root", ctypes.c_ulong),
+        ("subwindow", ctypes.c_ulong),
+        ("time", ctypes.c_ulong),
+        ("x", ctypes.c_int),
+        ("y", ctypes.c_int),
+        ("x_root", ctypes.c_int),
+        ("y_root", ctypes.c_int),
+        ("state", ctypes.c_uint),
+        ("is_hint", ctypes.c_char),
+        ("same_screen", ctypes.c_int),
+    ]
+
+
+class XEvent(ctypes.Union):
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("xbutton", XButtonEvent),
+        ("xmotion", XMotionEvent),
+        ("pad", ctypes.c_long * 24),
+    ]
+
+
+def main():
+    greeter_mode = "--greeter" in sys.argv
+    x11 = ctypes.CDLL(ctypes.util.find_library("X11"))
+    xtst = ctypes.CDLL(ctypes.util.find_library("Xtst"))
+
+    x11.XOpenDisplay.restype = ctypes.c_void_p
+    x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+    x11.XDefaultScreen.argtypes = [ctypes.c_void_p]
+    x11.XDisplayWidth.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    x11.XDisplayHeight.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    x11.XRootWindow.restype = ctypes.c_ulong
+    x11.XRootWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    x11.XDefaultVisual.restype = ctypes.c_void_p
+    x11.XDefaultVisual.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    x11.XDefaultDepth.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    x11.XCreateWindow.restype = ctypes.c_ulong
+    x11.XCreateWindow.argtypes = [
+        ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_int,
+        ctypes.c_uint, ctypes.c_uint, ctypes.c_uint, ctypes.c_int,
+        ctypes.c_uint, ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(XSetWindowAttributes),
+    ]
+    x11.XCreateGC.restype = ctypes.c_void_p
+    x11.XCreateGC.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_void_p]
+    x11.XCreatePixmap.restype = ctypes.c_ulong
+    x11.XCreatePixmap.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint]
+    x11.XSetWindowBackgroundPixmap.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong]
+    x11.XClearWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+    x11.XStoreName.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_char_p]
+    x11.XSetForeground.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong]
+    x11.XFillRectangle.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_uint, ctypes.c_uint]
+    x11.XDrawLine.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+    x11.XDrawString.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
+    x11.XLoadQueryFont.restype = ctypes.c_void_p
+    x11.XLoadQueryFont.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+    x11.XLoadFont.restype = ctypes.c_ulong
+    x11.XLoadFont.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+    x11.XSetFont.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong]
+    x11.XMapRaised.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+    x11.XNextEvent.argtypes = [ctypes.c_void_p, ctypes.POINTER(XEvent)]
+    x11.XFlush.argtypes = [ctypes.c_void_p]
+    x11.XStringToKeysym.restype = ctypes.c_ulong
+    x11.XStringToKeysym.argtypes = [ctypes.c_char_p]
+    x11.XKeysymToKeycode.restype = ctypes.c_ubyte
+    x11.XKeysymToKeycode.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+    x11.XWarpPointer.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_int, ctypes.c_int, ctypes.c_uint, ctypes.c_uint, ctypes.c_int, ctypes.c_int]
+
+    xtst.XTestFakeKeyEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_int, ctypes.c_ulong]
+    xtst.XTestFakeButtonEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_int, ctypes.c_ulong]
+    xtst.XTestFakeMotionEvent.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_ulong]
+
+    d = None
+    for _ in range(30):
+        d = x11.XOpenDisplay(None)
+        if d:
+            break
+        time.sleep(0.2)
+    if not d:
+        sys.exit(1)
+
+    scr = x11.XDefaultScreen(d)
+    root = x11.XRootWindow(d, scr)
+    scr_w = x11.XDisplayWidth(d, scr)
+    scr_h = x11.XDisplayHeight(d, scr)
+    win_w = scr_w if scr_w >= 320 else WIN_W
+    win_h = (scr_h // 2) if scr_h >= 640 else (scr_h if scr_h >= 240 else WIN_H)
+    win_x = 0
+    win_y = scr_h - win_h
+
+    attrs = XSetWindowAttributes()
+    attrs.override_redirect = 1
+    attrs.background_pixel = COL_BG
+    attrs.event_mask = ExposureMask | ButtonPressMask | ButtonReleaseMask | PointerMotionMask | Button1MotionMask
+
+    depth = x11.XDefaultDepth(d, scr)
+    win = x11.XCreateWindow(
+        d, root, win_x, win_y, win_w, win_h, 0,
+        depth, 1, x11.XDefaultVisual(d, scr),
+        CWOverrideRedirect | CWBackPixel | CWEventMask, ctypes.byref(attrs),
+    )
+    x11.XStoreName(d, win, b"rgds-osk")
+    pm = x11.XCreatePixmap(d, root, win_w, win_h, depth)
+    gc = x11.XCreateGC(d, pm, 0, None)
+
+    # Safely probe fonts via XLoadQueryFont (returns NULL instead of crashing with BadName)
+    font_char_w = 8
+    font_ascent = 10
+    font_candidates = (
+        (b"10x20", 10, 14),
+        (b"9x15bold", 9, 12),
+        (b"8x13bold", 8, 10),
+        (b"fixed", 6, 10),
+    ) if greeter_mode else (
+        (b"9x15bold", 9, 12),
+        (b"8x13bold", 8, 10),
+        (b"fixed", 6, 10),
+    )
+    for font_name, cw, asc in font_candidates:
+        finfo = x11.XLoadQueryFont(d, font_name)
+        if finfo:
+            fid = x11.XLoadFont(d, font_name)
+            if fid:
+                x11.XSetFont(d, gc, fid)
+                font_char_w = cw
+                font_ascent = asc
+            break
+
+    # Precompute key rectangles dynamically to fit win_w x win_h.
+    # In --greeter (login) mode, use the entire bottom screen as a pure keyboard (no trackpad).
+    show_trackpad = not greeter_mode
+    keys = []
+    title_h = 26
+    pad_h = int((win_h - title_h) * 0.30) if show_trackpad else 0
+    kb_top = (title_h + pad_h + 10) if show_trackpad else (title_h + 8)
+    gap = 4 if show_trackpad else 6
+    margin_x = 6
+    row_h = max(36, (win_h - kb_top - 8 - gap * (len(ROWS) - 1)) // len(ROWS))
+    usable_w = win_w - 2 * margin_x
+    for r_idx, row in enumerate(ROWS):
+        total_u = sum(item[3] for item in row)
+        x_cur = float(margin_x)
+        y_top = kb_top + r_idx * (row_h + gap)
+        for idx, (lbl, slbl, ksym, units, is_mod) in enumerate(row):
+            w_px = (usable_w - gap * (len(row) - 1)) * (units / total_u)
+            x1 = int(round(x_cur))
+            x2 = int(round(x_cur + w_px))
+            keys.append({
+                "x": x1, "y": y_top, "w": max(20, x2 - x1), "h": row_h,
+                "lbl": lbl, "slbl": slbl, "ksym": ksym, "is_mod": is_mod,
+            })
+            x_cur += w_px + gap
+
+    # Trackpad & mouse buttons (session mode only)
+    btn_w = max(130, int(win_w * 0.22))
+    pad_w = win_w - btn_w - 24
+    btn_h = (pad_h - 6) // 2
+    PAD_RECT = (8, title_h + 4, pad_w, pad_h)
+    LBTN_RECT = (16 + pad_w, title_h + 4, btn_w, btn_h)
+    RBTN_RECT = (16 + pad_w, title_h + 4 + btn_h + 6, btn_w, pad_h - btn_h - 6)
+    CLOSE_RECT = (win_w - 76, 3, 70, 20)
+
+    # State
+    shift_on = False
+    caps_on = False
+    ctrl_on = False
+    alt_on = False
+    pressed_key = None
+
+    # Virtual cursor on TOP screen (controlled smoothly by bottom trackpad!)
+    cur_x, cur_y = float(win_w // 2), float(win_h // 2)
+    pad_active = False
+    pad_last_x, pad_last_y = 0, 0
+    pad_moved = False
+    pending_click_btn = 0
+
+    def in_rect(px, py, rect):
+        rx, ry, rw, rh = rect
+        return rx <= px < rx + rw and ry <= py < ry + rh
+
+    def draw_bevel(x, y, w, h, fill, sunken=False):
+        x11.XSetForeground(d, gc, fill)
+        x11.XFillRectangle(d, pm, gc, x, y, w, h)
+        tl = COL_DARK if sunken else COL_HILITE
+        br = COL_HILITE if sunken else COL_DARK
+        x11.XSetForeground(d, gc, tl)
+        x11.XDrawLine(d, pm, gc, x, y, x + w - 1, y)
+        x11.XDrawLine(d, pm, gc, x, y, x, y + h - 1)
+        x11.XSetForeground(d, gc, br)
+        x11.XDrawLine(d, pm, gc, x, y + h - 1, x + w - 1, y + h - 1)
+        x11.XDrawLine(d, pm, gc, x + w - 1, y, x + w - 1, y + h - 1)
+
+    def draw_centered(x, y, w, h, text, color):
+        b = text.encode("ascii", "replace")
+        tw = len(b) * font_char_w
+        tx = x + max(4, (w - tw) // 2)
+        ty = y + (h + font_ascent) // 2
+        x11.XSetForeground(d, gc, color)
+        x11.XDrawString(d, pm, gc, tx, ty, b, len(b))
+
+    def redraw():
+        x11.XSetForeground(d, gc, COL_BG)
+        x11.XFillRectangle(d, pm, gc, 0, 0, win_w, win_h)
+
+        # XP Titlebar
+        x11.XSetForeground(d, gc, COL_TITLE)
+        x11.XFillRectangle(d, pm, gc, 0, 0, win_w, title_h)
+        title = b"RG DS Touch Keyboard" if not show_trackpad else b"RG DS Touch Keyboard & Trackpad (Top Screen Cursor)"
+        x11.XSetForeground(d, gc, COL_TITLE_TXT)
+        x11.XDrawString(d, pm, gc, 10, 18, title, len(title))
+        if not greeter_mode:
+            draw_bevel(*CLOSE_RECT, COL_KEY_MOD, False)
+            draw_centered(*CLOSE_RECT, "Close", COL_KEY_TXT)
+
+        # Trackpad surface (session mode only)
+        if show_trackpad:
+            draw_bevel(*PAD_RECT, COL_PAD_BG, sunken=True)
+            draw_centered(*PAD_RECT, "TRACKPAD (Drag to aim top screen, tap to click)", 0x99B4D1)
+            draw_bevel(*LBTN_RECT, COL_KEY, False)
+            draw_centered(*LBTN_RECT, "Left Click", COL_KEY_TXT)
+            draw_bevel(*RBTN_RECT, COL_KEY, False)
+            draw_centered(*RBTN_RECT, "Right Click", COL_KEY_TXT)
+
+        # Keys
+        for k in keys:
+            active = (
+                k is pressed_key
+                or (k["ksym"] == "Shift_L" and shift_on)
+                or (k["ksym"] == "Caps_Lock" and caps_on)
+                or (k["ksym"] == "Control_L" and ctrl_on)
+                or (k["ksym"] == "Alt_L" and alt_on)
+            )
+            fill = COL_KEY_ACTIVE if active else (COL_KEY_MOD if k["is_mod"] else COL_KEY)
+            fg = COL_KEY_TXT_ACT if active else COL_KEY_TXT
+            draw_bevel(k["x"], k["y"], k["w"], k["h"], fill, sunken=active)
+            use_shift = shift_on ^ (caps_on and len(k["lbl"]) == 1 and k["lbl"].isalpha())
+            lbl = k["slbl"] if use_shift else k["lbl"]
+            draw_centered(k["x"], k["y"], k["w"], k["h"], lbl, fg)
+        x11.XSetWindowBackgroundPixmap(d, win, pm)
+        x11.XClearWindow(d, win)
+        x11.XFlush(d)
+
+    def keycode(ksym_name):
+        ks = x11.XStringToKeysym(ksym_name.encode("ascii"))
+        return x11.XKeysymToKeycode(d, ks) if ks else 0
+
+    def send_key(ksym_name):
+        nonlocal shift_on, ctrl_on, alt_on
+        kc = keycode(ksym_name)
+        if not kc:
+            return
+        mods = []
+        if shift_on:
+            mods.append(keycode("Shift_L"))
+        if ctrl_on:
+            mods.append(keycode("Control_L"))
+        if alt_on:
+            mods.append(keycode("Alt_L"))
+        for m in mods:
+            if m:
+                xtst.XTestFakeKeyEvent(d, m, 1, 0)
+        xtst.XTestFakeKeyEvent(d, kc, 1, 0)
+        xtst.XTestFakeKeyEvent(d, kc, 0, 0)
+        for m in reversed(mods):
+            if m:
+                xtst.XTestFakeKeyEvent(d, m, 0, 0)
+        x11.XFlush(d)
+        # Auto-release one-shot Shift/Ctrl/Alt
+        shift_on = False
+        ctrl_on = False
+        alt_on = False
+
+    def move_top_cursor(x, y):
+        xtst.XTestFakeMotionEvent(d, scr, int(x), int(y), 0)
+        x11.XFlush(d)
+
+    def click_top(button):
+        move_top_cursor(cur_x, cur_y)
+        xtst.XTestFakeButtonEvent(d, button, 1, 0)
+        xtst.XTestFakeButtonEvent(d, button, 0, 0)
+        x11.XFlush(d)
+
+    x11.XMapRaised(d, win)
+    redraw()
+
+    ev = XEvent()
+    while True:
+        x11.XNextEvent(d, ctypes.byref(ev))
+        if ev.type == Expose:
+            redraw()
+        elif ev.type == ButtonPress and ev.xbutton.button == 1:
+            px, py = ev.xbutton.x, ev.xbutton.y
+            if not greeter_mode and in_rect(px, py, CLOSE_RECT):
+                sys.exit(0)
+            if show_trackpad:
+                if in_rect(px, py, PAD_RECT):
+                    pad_active = True
+                    pad_last_x, pad_last_y = px, py
+                    pad_moved = False
+                    continue
+                if in_rect(px, py, LBTN_RECT):
+                    pending_click_btn = 1
+                    continue
+                if in_rect(px, py, RBTN_RECT):
+                    pending_click_btn = 3
+                    continue
+            for k in keys:
+                if in_rect(px, py, (k["x"], k["y"], k["w"], k["h"])):
+                    pressed_key = k
+                    ks = k["ksym"]
+                    if ks == "Shift_L":
+                        shift_on = not shift_on
+                    elif ks == "Caps_Lock":
+                        caps_on = not caps_on
+                        send_key("Caps_Lock")
+                    elif ks == "Control_L":
+                        ctrl_on = not ctrl_on
+                    elif ks == "Alt_L":
+                        alt_on = not alt_on
+                    else:
+                        send_key(ks)
+                    redraw()
+                    break
+        elif ev.type == MotionNotify and pad_active:
+            px, py = ev.xmotion.x, ev.xmotion.y
+            # Ignore our own synthetic XTest warp events aimed at the top screen (y < 0)
+            if not in_rect(px, py, PAD_RECT):
+                continue
+            dx = (px - pad_last_x) * 1.4
+            dy = (py - pad_last_y) * 1.4
+            if abs(dx) > 2 or abs(dy) > 2:
+                pad_moved = True
+            pad_last_x, pad_last_y = px, py
+            cur_x = max(0.0, min(float(win_w - 1), cur_x + dx))
+            cur_y = max(0.0, min(float(win_h - 1), cur_y + dy))
+            move_top_cursor(cur_x, cur_y)
+        elif ev.type == ButtonRelease and ev.xbutton.button == 1:
+            if pending_click_btn:
+                btn = pending_click_btn
+                pending_click_btn = 0
+                click_top(btn)
+            if pad_active:
+                pad_active = False
+                if not pad_moved:
+                    click_top(1)
+            if pressed_key is not None:
+                pressed_key = None
+                redraw()
+
+
+if __name__ == "__main__":
+    main()

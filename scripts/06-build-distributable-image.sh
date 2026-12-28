@@ -1,0 +1,227 @@
+#!/usr/bin/env bash
+# Builds a clean, legal, distributable BYO-ISO Armbian Debian 13 (Trixie) ARM64 image
+# for the Anbernic RG DS with the full 3-Stage Windows XP Setup & OOBE pipeline.
+#
+# ZERO Microsoft files, ZERO personal credentials, ZERO proprietary emulators!
+#
+# Usage: sudo ./scripts/06-build-distributable-image.sh [output-name]
+set -euo pipefail
+
+export PATH="$PATH:/usr/sbin:/sbin"
+
+if [ "$(id -u)" -ne 0 ]; then
+    echo "Error: run with sudo." >&2
+    exit 1
+fi
+
+REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+PARENT_DIR="$(cd "$REPO_DIR/.." && pwd)"
+OUT_NAME="${1:-RGDS-WinXP-BYO-ISO-v1.0}"
+
+# Locate base Armbian image and pre-cached open-source assets
+ARMBIAN_XZ="${ARMBIAN_XZ:-$(ls "$REPO_DIR"/images/Armbian_*rg-ds*trixie*.img.xz "$PARENT_DIR"/images/Armbian_*rg-ds*trixie*.img.xz 2>/dev/null | head -n1 || true)}"
+WIN4WINE_SRC="${WIN4WINE_SRC:-$([ -d "$REPO_DIR/third_party/win4wine" ] && echo "$REPO_DIR/third_party/win4wine" || echo "$PARENT_DIR/third_party/win4wine")}"
+CACHE_ROOT="${CACHE_ROOT:-$([ -d "$REPO_DIR/work/cache" ] && echo "$REPO_DIR/work/cache" || echo "$PARENT_DIR/work/cache")}"
+WINE_CACHE="$CACHE_ROOT/wine-install"
+W4W_BIN="$CACHE_ROOT/win4wine-v0.21.0/w4w-linux-arm64"
+BRIDGE_CACHE="$CACHE_ROOT/bridge-arm64"
+BOX64_DEB="$(ls "$CACHE_ROOT"/box64/box64-generic-arm_*.deb 2>/dev/null | head -n1 || true)"
+MELONDS_SO="$CACHE_ROOT/emulators/libretro/melondsds_libretro.so"
+
+for req in "$ARMBIAN_XZ" "$WIN4WINE_SRC" "$WINE_CACHE" "$W4W_BIN" "$BOX64_DEB"; do
+    if [ -z "$req" ] || [ ! -e "$req" ]; then
+        echo "Error: missing required open-source build input: $req" >&2
+        exit 1
+    fi
+done
+
+BUILD_DIR="$REPO_DIR/work/dist-build"
+DIST_DIR="$REPO_DIR/dist"
+IMG="$BUILD_DIR/${OUT_NAME}.img"
+MNT="$BUILD_DIR/mnt"
+mkdir -p "$BUILD_DIR" "$DIST_DIR" "$MNT"
+
+LOOP_DEV=""
+cleanup() {
+    set +e
+    sync
+    mountpoint -q "$MNT/boot" && umount "$MNT/boot"
+    mountpoint -q "$MNT" && umount "$MNT"
+    [ -n "$LOOP_DEV" ] && losetup -d "$LOOP_DEV"
+}
+trap cleanup EXIT
+
+echo "=== [1/7] Decompressing clean stock Armbian Trixie image -> $IMG ==="
+rm -f "$IMG"
+xz -dc "$ARMBIAN_XZ" > "$IMG"
+
+echo "=== [2/7] Growing image to 8 GiB and enabling ext4 ea_inode ==="
+truncate -s 8G "$IMG"
+parted -s "$IMG" resizepart 2 100%
+LOOP_DEV="$(losetup --find --show --partscan "$IMG")"
+e2fsck -f -y "${LOOP_DEV}p2" || true
+resize2fs "${LOOP_DEV}p2"
+tune2fs -O ea_inode "${LOOP_DEV}p2"
+
+echo "=== [3/7] Staging RG DS overlay & open-source Win4Wine + prebuilt bridge ==="
+mount "${LOOP_DEV}p2" "$MNT"
+mount "${LOOP_DEV}p1" "$MNT/boot"
+
+# Copy clean repository overlay (Plymouth NTLDR, Stage 1/2/3 wizards, gamepad, LEDs, touch2mouse, OSK)
+rsync -a --chown=root:root "$REPO_DIR/overlay/" "$MNT/"
+chmod +x "$MNT"/usr/local/bin/* "$MNT"/usr/local/sbin/* 2>/dev/null || true
+
+# Stage open-source Win4Wine + LGPL Wine + w4w + prebuilt open-source .local/bridge (ZERO Microsoft files!)
+STAGE="$MNT/opt/rgds-xp"
+mkdir -p "$STAGE/win4wine/.local/bin" "$STAGE/win4wine/.local/wine-install"
+cp -f "$BOX64_DEB" "$STAGE/box64-generic-arm.deb"
+rsync -a --delete --exclude='.git' --exclude='.local/assets' --exclude='.local/shared' --exclude='.local/shells' \
+    "$WIN4WINE_SRC/" "$STAGE/win4wine/"
+cp -f "$W4W_BIN" "$STAGE/win4wine/.local/bin/w4w"
+chmod 755 "$STAGE/win4wine/.local/bin/w4w"
+rsync -a --delete "$WINE_CACHE/" "$STAGE/win4wine/.local/wine-install/"
+if [ -d "$BRIDGE_CACHE" ]; then
+    mkdir -p "$STAGE/win4wine/.local/bridge"
+    rsync -a --delete "$BRIDGE_CACHE/" "$STAGE/win4wine/.local/bridge/"
+fi
+if [ -f "$MELONDS_SO" ]; then
+    mkdir -p "$MNT/etc/skel/.config/retroarch/cores"
+    install -m 755 "$MELONDS_SO" "$MNT/etc/skel/.config/retroarch/cores/melondsds_libretro.so"
+fi
+
+# Initialize first-boot state machine = stage1 & disable Armbian's text firstrun wizard
+mkdir -p "$MNT/var/lib/rgds-setup"
+echo "stage1" > "$MNT/var/lib/rgds-setup/state"
+rm -f "$MNT/root/.not_logged_in_yet"
+
+# Configure silent boot kernel arguments for Plymouth (Boot 1 NTLDR -> Boot 2+ XP Pro) + cma=64M
+if [ -f "$MNT/boot/armbianEnv.txt" ]; then
+    grep -q "^console=" "$MNT/boot/armbianEnv.txt" && \
+        sed -i "s/^console=.*/console=serial/" "$MNT/boot/armbianEnv.txt" || \
+        echo "console=serial" >> "$MNT/boot/armbianEnv.txt"
+    EXTRA="quiet splash loglevel=0 logo.nologo vt.global_cursor_default=0 plymouth.ignore-serial-consoles cma=64M"
+    if grep -q "^extraargs=" "$MNT/boot/armbianEnv.txt"; then
+        sed -i "s|^extraargs=.*|extraargs=${EXTRA}|" "$MNT/boot/armbianEnv.txt"
+    else
+        echo "extraargs=${EXTRA}" >> "$MNT/boot/armbianEnv.txt"
+    fi
+fi
+
+sync
+cleanup
+trap - EXIT
+
+echo "=== [4/7] Installing ARM64 packages, Box64, Plymouth NTLDR, NetworkManager & RetroArch in chroot ==="
+"$REPO_DIR/scripts/02-mount-chroot.sh" "$IMG" /bin/bash -c '
+set -euo pipefail
+export DEBIAN_FRONTEND=noninteractive
+apt-get update
+
+# Install Box64 0.4.5
+dpkg -i /opt/rgds-xp/box64-generic-arm.deb || apt-get install -f -y
+rm -f /opt/rgds-xp/box64-generic-arm.deb
+
+# Install runtime stack (X11, LightDM, PipeWire-ALSA, NetworkManager, Plymouth, Setup Python UI, RetroArch, xfce4-terminal)
+apt-get install -y --no-install-recommends \
+    ca-certificates curl xz-utils zstd jq locales parted dosfstools rsync \
+    7zip p7zip-full cabextract xvfb xauth xinit \
+    xserver-xorg x11-xserver-utils x11-xkb-utils xinput x11-utils \
+    lightdm lightdm-gtk-greeter liblightdm-gobject-1-0 \
+    polkitd pkexec libpam-systemd udisks2 avahi-daemon libnss-myhostname \
+    network-manager \
+    pipewire pipewire-pulse pipewire-alsa wireplumber alsa-utils \
+    gvfs gvfs-backends gvfs-fuse smbclient gnome-keyring libpam-gnome-keyring \
+    plymouth plymouth-themes console-setup-linux \
+    python3 python3-pil python3-evdev ffmpeg \
+    libx11-6 libxext6 libxrender1 libxrandr2 libxi6 libxcursor1 libxinerama1 libxcomposite1 libxfixes3 \
+    libfreetype6 libfontconfig1 libgnutls30t64 libgl1 libegl1 libasound2t64 libpulse0 libdbus-1-3 libudev1 libunwind8 \
+    libgstreamer1.0-0 libgstreamer-plugins-base1.0-0 \
+    gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-ugly gstreamer1.0-libav \
+    libxcb1 libxcb-composite0 libxcb-damage0 libxcb-shape0 libxcb-xtest0 libxcb-randr0 \
+    libxcb-present0 libxcb-render0 libxcb-xfixes0 libwayland-client0 libxkbcommon0 \
+    libglib2.0-0 libgdk-pixbuf-2.0-0 libcairo2 libpango-1.0-0 libpangocairo-1.0-0 librsvg2-common \
+    xfce4-terminal mousepad \
+    retroarch retroarch-assets libretro-core-info \
+    libretro-desmume libretro-mgba libretro-snes9x libretro-gambatte libretro-genesisplusgx libretro-nestopia
+
+# Symlink system libretro cores into /etc/skel/.config/retroarch/cores
+mkdir -p /etc/skel/.config/retroarch/cores
+for so in /usr/lib/aarch64-linux-gnu/libretro/*_libretro.so; do
+    [ -f "$so" ] && ln -sf "$so" "/etc/skel/.config/retroarch/cores/$(basename "$so")"
+done
+for d in /usr/share/applications/com.libretro.RetroArch.desktop /usr/share/applications/retroarch.desktop; do
+    [ -f "$d" ] && sed -i "s|^Exec=retroarch|Exec=/usr/local/bin/rgds-retroarch|" "$d"
+done
+
+# Configure Plymouth default Boot 1 theme = clean-room rgds-ntldr & rebuild initramfs
+if command -v plymouth-set-default-theme >/dev/null 2>&1; then
+    plymouth-set-default-theme -R rgds-ntldr || true
+fi
+
+# Switch netplan from networkd -> NetworkManager cleanly
+if ls /etc/netplan/*.yaml >/dev/null 2>&1; then
+    sed -i "s/renderer:[[:space:]]*networkd/renderer: NetworkManager/g" /etc/netplan/*.yaml
+fi
+rm -f /etc/netplan/armbian.yaml
+
+# Tune zram to zstd 100%
+if [ -f /etc/default/armbian-zram-config ]; then
+    sed -i "s/^#*SWAP_ALGORITHM=.*/SWAP_ALGORITHM=zstd/" /etc/default/armbian-zram-config
+    sed -i "s/^#*ZRAM_PERCENTAGE=.*/ZRAM_PERCENTAGE=100/" /etc/default/armbian-zram-config
+fi
+
+# Enable RG DS services + Stage 1 First-Boot Wizard (LightDM enabled automatically at end of Stage 3!)
+systemctl enable NetworkManager.service rgds-touch2mouse.service rgds-gamepad.service rgds-audio-init.service rgds-leds.service rgds-firstboot.service
+systemctl disable lightdm.service rgds-pad2key.service systemd-networkd.service systemd-networkd-wait-online.service avahi-daemon.service cups.service rsyslog.service cron.service 2>/dev/null || true
+
+# Clean caches & machine-specific IDs for safe public distribution
+apt-get clean
+rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/* /var/log/*.log /var/log/apt/*
+rm -f /etc/ssh/ssh_host_* /root/.bash_history /root/.ssh/authorized_keys
+truncate -s 0 /etc/machine-id
+'
+
+echo "=== [5/7] Running strict legal & privacy audit on built image ==="
+LOOP_DEV="$(losetup --find --show --partscan "$IMG")"
+mount "${LOOP_DEV}p2" "$MNT"
+mount "${LOOP_DEV}p1" "$MNT/boot"
+
+BAD=0
+# 1. Zero Microsoft ISOs or extracted XP binaries
+if find "$MNT" -iname "*.iso" -o -iname "ntoskrnl.exe" -o -iname "winntbbu.dll" -o -iname "title.wma" -o -iname "xp-explorer.exe" | grep -q .; then
+    echo "AUDIT FAIL: Microsoft files found inside distributable image!" >&2
+    BAD=1
+fi
+# 2. Zero proprietary DraStic binaries
+if find "$MNT" -iname "drastic" | grep -q .; then
+    echo "AUDIT FAIL: Proprietary DraStic binary found inside distributable image!" >&2
+    BAD=1
+fi
+# 3. Zero personal Wi-Fi creds, SSH keys, or user home directories
+if ls "$MNT/home/" 2>/dev/null | grep -q . || [ -f "$MNT/etc/netplan/armbian.yaml" ] || ls "$MNT/etc/NetworkManager/system-connections/"* 2>/dev/null | grep -q .; then
+    echo "AUDIT FAIL: Personal user data or Wi-Fi credentials found inside image!" >&2
+    BAD=1
+fi
+# 4. Verify Stage 1 state & Plymouth NTLDR theme are installed
+[ "$(cat "$MNT/var/lib/rgds-setup/state" 2>/dev/null)" = "stage1" ] || { echo "AUDIT FAIL: state != stage1" >&2; BAD=1; }
+[ -f "$MNT/usr/share/plymouth/themes/rgds-ntldr/rgds-ntldr.plymouth" ] || { echo "AUDIT FAIL: rgds-ntldr missing" >&2; BAD=1; }
+[ -f "$MNT/opt/rgds-xp/win4wine/.local/bridge/xp-greeter" ] || { echo "AUDIT FAIL: prebuilt xp-greeter missing" >&2; BAD=1; }
+
+if [ "$BAD" -ne 0 ]; then
+    exit 1
+fi
+echo "AUDIT PASSED: 0 Microsoft files, 0 proprietary binaries, 0 credentials, Stage 1 + Plymouth NTLDR verified!"
+
+# Zero-fill free space for ultra-small .img.xz compression!
+echo "=== [6/7] Zeroing free space & unmounting ==="
+dd if=/dev/zero of="$MNT/.zerofile" bs=4M status=none 2>/dev/null || true
+rm -f "$MNT/.zerofile"
+sync
+cleanup
+trap - EXIT
+
+echo "=== [7/7] Compressing final distributable image -> $DIST_DIR/${OUT_NAME}.img.xz ==="
+xz -T0 -6 -c "$IMG" > "$DIST_DIR/${OUT_NAME}.img.xz"
+(cd "$DIST_DIR" && sha256sum "${OUT_NAME}.img.xz" > "${OUT_NAME}.img.xz.sha256")
+ls -lh "$DIST_DIR/${OUT_NAME}.img.xz" "$DIST_DIR/${OUT_NAME}.img.xz.sha256"
+echo "SUCCESS! Distributable BYO-ISO image ready at: $DIST_DIR/${OUT_NAME}.img.xz"

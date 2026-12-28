@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Launches RetroArch with RG DS gamepad automatically switched to Xbox One Controller mode
+# (disables desktop pad2key while running, restores it cleanly on exit).
+export PAN_MESA_DEBUG=noafbc
+exec /usr/local/bin/rgds-xbox-run /usr/bin/retroarch "$@"

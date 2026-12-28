@@ -1,0 +1,103 @@
+diff --git a/bridge-wm/proxy.c b/bridge-wm/proxy.c
+index cc6223c..9102d3b 100644
+--- a/bridge-wm/proxy.c
++++ b/bridge-wm/proxy.c
+@@ -129,7 +129,9 @@ static void geometry_command(HWND hwnd, unsigned long xid)
+     GetClientRect(hwnd, &r);
+     ClientToScreen(hwnd, &pt);
+     snprintf(data, sizeof(data), "geometry %lx %ld %ld %ld %ld\n", xid,
+-             pt.x, pt.y, r.right, r.bottom);
++             pt.x - GetSystemMetrics(SM_XVIRTUALSCREEN),
++             pt.y - GetSystemMetrics(SM_YVIRTUALSCREEN),
++             r.right, r.bottom);
+     write_command(data);
+ }
+ 
+@@ -854,7 +856,13 @@ static BOOL geometry_line(const char *line, unsigned long *xid, long long *x, lo
+         *x < -65535 || *x > 65535 || *y < -65535 || *y > 65535 ||
+         ax < -65535 || ax > 65535 || ay < -65535 || ay > 65535 ||
+         (*maximized != 0 && *maximized != 1)) return FALSE;
+-    SetRect(workarea, ax, ay, ax + aw, ay + ah);
++    {
++        int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
++        int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
++        *x += vx;
++        *y += vy;
++        SetRect(workarea, ax + vx, ay + vy, ax + vx + aw, ay + vy + ah);
++    }
+     return TRUE;
+ }
+ 
+diff --git a/greeter/xp-greeter.c b/greeter/xp-greeter.c
+index d36719e..ddacef1 100644
+--- a/greeter/xp-greeter.c
++++ b/greeter/xp-greeter.c
+@@ -168,6 +168,18 @@ static void log_on(int index)
+     char *status = assets_string(screen->assets, MODULE_WINLOGON, 1682), *problem = NULL;
+ 
+     screen->mode = MODE_LOGON;
++    /* Expand post-password Welcome screen across both stacked 640x480 screens (640x960). */
++    {
++        int full_w = DisplayWidth(d, DefaultScreen(d));
++        int full_h = DisplayHeight(d, DefaultScreen(d));
++        if (full_w != width || full_h != height) {
++            width = full_w;
++            height = full_h;
++            XResizeWindow(d, window, width, height);
++            XRaiseWindow(d, window);
++            welcome_clear_layers(screen);
++        }
++    }
+     welcome_set_status(screen, status);
+     g_free(status);
+     screen->hover = -1;
+@@ -187,6 +199,11 @@ static void log_on(int index)
+         log_line("cannot start session %s: %s", session ? session : "(default)", problem);
+         g_free(problem);
+         screen->mode = MODE_LIST;
++        if (width == 640 && height == 960) {
++            height = 480;
++            XResizeWindow(d, window, width, height);
++            welcome_clear_layers(screen);
++        }
+         welcome_set_status(screen, "");
+         select_user(-1);
+     }
+@@ -487,13 +504,17 @@ static gboolean on_x(gint fd, GIOCondition condition, gpointer unused)
+             press(e.xbutton.x, e.xbutton.y);
+         } else if (e.type == ButtonRelease && e.xbutton.button == 1) {
+             release(e.xbutton.x, e.xbutton.y);
+-        } else if (e.type == ConfigureNotify && e.xconfigure.window == DefaultRootWindow(d) &&
+-                   (e.xconfigure.width != width || e.xconfigure.height != height)) {
+-            /* The screen's size changed (a monitor was set up). */
+-            width = e.xconfigure.width, height = e.xconfigure.height;
+-            XResizeWindow(d, window, width, height);
+-            welcome_clear_layers(screen);
+-            refresh();
++        } else if (e.type == ConfigureNotify && e.xconfigure.window == DefaultRootWindow(d)) {
++            int nw = e.xconfigure.width, nh = e.xconfigure.height;
++            if (screen->mode == MODE_LIST && nw == 640 && nh == 960)
++                nh = 480;
++            if (nw != width || nh != height) {
++                /* The screen's size changed (a monitor was set up). */
++                width = nw, height = nh;
++                XResizeWindow(d, window, width, height);
++                welcome_clear_layers(screen);
++                refresh();
++            }
+         }
+     }
+     draw();
+@@ -574,6 +595,12 @@ int main(int argc, char **argv)
+     screen->can_standby = ldm_can_suspend();
+ 
+     window = xwin_cover(d, KeyPressMask | ButtonPressMask | ButtonReleaseMask | PointerMotionMask, &width, &height);
++    /* Dual stacked 640x480 handheld (RG DS): keep password login screen on top display (640x480)
++       so the bottom display hosts the on-screen keyboard. */
++    if (width == 640 && height == 960) {
++        height = 480;
++        XResizeWindow(d, window, width, height);
++    }
+     xwin_cursors(d, &cursor_arrow, &cursor_hand);
+     XDefineCursor(d, window, cursor_arrow);
+     XDefineCursor(d, DefaultRootWindow(d), cursor_arrow);

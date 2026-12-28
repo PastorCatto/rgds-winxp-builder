@@ -1,0 +1,5 @@
+# zram-tools configuration for Anbernic RG DS (3 GB RAM + Box64/Wine)
+ALGO=zstd
+# Allocate 100% of physical RAM (~3 GB uncompressed -> ~1 GB actual RAM when compressed)
+PERCENT=100
+PRIORITY=100

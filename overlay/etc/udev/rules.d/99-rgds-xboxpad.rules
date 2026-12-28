@@ -1,0 +1,2 @@
+# Allow desktop user, RetroArch, DraStic, and Wine full access to unified RG DS Xbox One controller
+SUBSYSTEM=="input", ATTRS{name}=="Microsoft X-Box One pad", MODE="0666", TAG+="uaccess"

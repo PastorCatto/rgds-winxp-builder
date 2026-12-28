@@ -1,0 +1,8 @@
+[Plymouth Theme]
+Name=RG DS NTLDR Setup Loader
+Description=Clean-room classic black-and-gray text-mode loader shown before XP ISO is supplied
+ModuleName=script
+
+[script]
+ImageDir=/usr/share/plymouth/themes/rgds-ntldr
+ScriptFile=/usr/share/plymouth/themes/rgds-ntldr/rgds-ntldr.script

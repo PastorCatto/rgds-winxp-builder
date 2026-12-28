@@ -1,0 +1,17 @@
+# Build outputs, downloaded images, and user-supplied ISOs (NEVER commit Microsoft files!)
+images/
+work/
+dist/
+third_party/
+*.img
+*.img.xz
+*.img.zst
+*.iso
+*.ISO
+*.deb
+*.tar.xz
+*.tar.gz
+*.sha256
+__pycache__/
+*.pyc
+.DS_Store

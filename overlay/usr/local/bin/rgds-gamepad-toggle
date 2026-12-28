@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Toggles RG DS gamepad between Desktop Pad2Key mode and Xbox One Controller mode
+# (useful for playing Windows XP games inside Wine that want an XInput controller).
+set -euo pipefail
+MODE_FILE="/run/rgds-gamepad-mode"
+CUR="$(cat "$MODE_FILE" 2>/dev/null || echo desktop)"
+if [ "$CUR" = "xbox" ]; then
+    echo "desktop" > "$MODE_FILE"
+    MSG="RG DS Gamepad switched to DESKTOP mode (Arrows/Enter/Win)."
+else
+    echo "xbox" > "$MODE_FILE"
+    MSG="RG DS Gamepad switched to XBOX ONE CONTROLLER mode! (Press SELECT+HOME anytime to toggle back)"
+fi
+echo "$MSG"
+if command -v xmessage >/dev/null 2>&1 && [ -n "${DISPLAY:-}" ]; then
+    xmessage -center -timeout 3 -buttons OK:0 "$MSG" >/dev/null 2>&1 || true
+fi

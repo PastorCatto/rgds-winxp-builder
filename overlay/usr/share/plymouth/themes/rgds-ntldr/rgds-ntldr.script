@@ -1,0 +1,52 @@
+# RG DS Pre-ISO Clean-Room NTLDR Black & Gray Segmented Block Loader
+# Renders on the 640x480 top screen (DSI-2); bottom screen stays pitch black.
+Window.SetBackgroundTopColor(0.0, 0.0, 0.0);
+Window.SetBackgroundBottomColor(0.0, 0.0, 0.0);
+
+bg_img = Image("ntldr_bg.png");
+bg_sprite = Sprite(bg_img);
+bg_sprite.SetX(0);
+bg_sprite.SetY(0);
+bg_sprite.SetZ(1);
+
+blk_img = Image("ntldr_block.png");
+max_blocks = 76;
+blocks = [];
+for (i = 0; i < max_blocks; i++) {
+    s = Sprite(blk_img);
+    s.SetX(16 + i * 8);
+    s.SetY(400);
+    s.SetZ(2);
+    s.SetOpacity(0);
+    blocks[i] = s;
+}
+
+progress_val = 0.05;
+tick = 0;
+
+fun update_bar(frac) {
+    if (frac < 0.02) frac = 0.02;
+    if (frac > 1.0) frac = 1.0;
+    filled = Math.Int(frac * max_blocks);
+    for (i = 0; i < max_blocks; i++) {
+        if (i < filled) blocks[i].SetOpacity(1);
+        else blocks[i].SetOpacity(0);
+    }
+}
+
+fun progress_callback(duration, progress) {
+    if (progress > progress_val) progress_val = progress;
+    update_bar(progress_val);
+}
+
+fun refresh_callback() {
+    tick++;
+    # Smooth crawl even when systemd progress updates are sparse
+    auto_frac = Math.Min(0.95, 0.08 + tick * 0.004);
+    if (auto_frac > progress_val) progress_val = auto_frac;
+    update_bar(progress_val);
+}
+
+Plymouth.SetBootProgressFunction(progress_callback);
+Plymouth.SetRefreshFunction(refresh_callback);
+update_bar(0.08);

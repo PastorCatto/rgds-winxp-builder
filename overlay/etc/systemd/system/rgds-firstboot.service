@@ -1,0 +1,19 @@
+[Unit]
+Description=RG DS 3-Stage Windows XP First-Boot Setup Wizard
+After=systemd-user-sessions.service NetworkManager.service rgds-touch2mouse.service rgds-gamepad.service rgds-audio-init.service plymouth-quit-wait.service
+Conflicts=getty@tty7.service lightdm.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/rgds-firstboot-session.sh
+Restart=on-failure
+RestartSec=2
+StandardInput=tty
+StandardOutput=journal
+StandardError=journal
+TTYPath=/dev/tty7
+TTYReset=yes
+TTYVHangup=yes
+
+[Install]
+WantedBy=graphical.target

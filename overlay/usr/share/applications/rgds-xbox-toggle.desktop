@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Toggle Xbox One Controller Mode
+Comment=Switch RG DS controls between Desktop shortcuts and Xbox One gamepad (or press SELECT+HOME)
+Exec=/usr/local/bin/rgds-gamepad-toggle
+Icon=input-gaming
+Terminal=false
+Categories=Game;Utility;

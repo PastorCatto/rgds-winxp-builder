@@ -1,0 +1,12 @@
+[Unit]
+Description=RG DS Battery & Wi-Fi Indicator LED Daemon
+After=NetworkManager.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /usr/local/bin/rgds-leds.py
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

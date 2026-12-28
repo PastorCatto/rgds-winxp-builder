@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Runs any emulator or game with the RG DS gamepad automatically switched from
+# Desktop Pad2Key mode into unified "Microsoft X-Box One pad" (045e:02ea) mode,
+# and restores Desktop mode cleanly on exit (even on crash).
+#
+# Usage: rgds-xbox-run <command> [args...]
+set -u
+LOCK="/run/rgds-gamepad-locks/$$.lock"
+cleanup() {
+    rm -f "$LOCK" 2>/dev/null || true
+}
+trap cleanup EXIT INT TERM HUP
+mkdir -p /run/rgds-gamepad-locks 2>/dev/null || true
+: > "$LOCK" 2>/dev/null || true
+"$@"
+exit $?

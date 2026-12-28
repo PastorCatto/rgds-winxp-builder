@@ -1,0 +1,55 @@
+# Anbernic RG DS (RK3568, 4-core Cortex-A55, 3 GB RAM) Box64 memory tuning
+# Keeps full Dynarec on xp-explorer.exe, proxy.exe, xptray.exe, and all user apps/games!
+
+[wine]
+BOX64_MAXCPU=4
+
+[wine64]
+BOX64_MAXCPU=4
+
+# Idle background Wine system daemons: disable Dynarec JIT caches (~30-70 MB saved EACH!)
+[start.exe]
+BOX64_DYNAREC=0
+BOX64_MAXCPU=4
+
+[winedevice.exe]
+BOX64_DYNAREC=0
+BOX64_MAXCPU=4
+
+[plugplay.exe]
+BOX64_DYNAREC=0
+BOX64_MAXCPU=4
+
+[services.exe]
+BOX64_DYNAREC=0
+BOX64_MAXCPU=4
+
+[svchost.exe]
+BOX64_DYNAREC=0
+BOX64_MAXCPU=4
+
+[rpcss.exe]
+BOX64_DYNAREC=0
+BOX64_MAXCPU=4
+
+# Wine internal /desktop stub (distinct from real XP shell xp-explorer.exe!)
+[explorer.exe]
+BOX64_DYNAREC=0
+BOX64_MAXCPU=4
+
+# Thin Win4Wine taskbar-tray helper (idle most of the time; ~100MB saved!)
+[xptray.exe]
+BOX64_DYNAREC=0
+BOX64_MAXCPU=4
+
+# Keep Dynarec ON for proxy.exe so native Linux window XP frames paint/resize instantaneously!
+[proxy.exe]
+BOX64_DYNAREC=1
+BOX64_MAXCPU=4
+BOX64_DYNAREC_BIGBLOCK=0
+
+# Real XP shell keeps full Dynarec speed!
+[xp-explorer.exe]
+BOX64_DYNAREC=1
+BOX64_MAXCPU=4
+BOX64_DYNAREC_BIGBLOCK=0

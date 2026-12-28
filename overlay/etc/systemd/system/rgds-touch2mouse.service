@@ -1,0 +1,13 @@
+[Unit]
+Description=RG DS dual touchscreen to dual absolute pointer bridge (Wine X11 fix)
+After=systemd-udev-settle.service
+Before=display-manager.service lightdm.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/rgds-touch2mouse.py
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

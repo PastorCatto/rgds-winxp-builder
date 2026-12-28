@@ -1,0 +1,11 @@
+[Unit]
+Description=RG DS RK817 Audio Output Routing (HPOL/HPOR -> External Speaker Amps)
+After=alsa-restore.service sound.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'amixer -c 0 cset name="Playback Mux" "HP" >/dev/null 2>&1; amixer -c 0 cset name="Internal Speakers Switch" on >/dev/null 2>&1; amixer -c 0 cset name="Master Playback Volume" 255,255 >/dev/null 2>&1'
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

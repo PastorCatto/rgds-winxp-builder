@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Runs inside X11 :0 started by rgds-firstboot-session.sh
+set -euo pipefail
+STATE="${1:-stage1}"
+
+# Configure native 640x480 stacked dual displays (DSI-2 top +0+0, DSI-1 bottom +0+480) + 1:1 touch
+if command -v xrandr >/dev/null 2>&1; then
+    xrandr --output DSI-2 --mode 640x480 --pos 0x0 --primary \
+           --output DSI-1 --mode 640x480 --pos 0x480 || true
+fi
+/usr/local/bin/rgds-map-touch.sh 2>/dev/null || true
+xset s off -dpms s noblank 2>/dev/null || true
+
+case "$STATE" in
+    stage1) exec python3 /usr/local/sbin/rgds-stage1-setup.py ;;
+    stage2) exec python3 /usr/local/sbin/rgds-stage2-gui-setup.py ;;
+    stage3) exec python3 /usr/local/sbin/rgds-stage3-oobe.py ;;
+    *)      exit 0 ;;
+esac

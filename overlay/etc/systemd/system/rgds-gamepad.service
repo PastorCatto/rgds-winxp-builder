@@ -1,0 +1,13 @@
+[Unit]
+Description=RG DS Unified Gamepad Daemon (Desktop Pad2Key + Xbox One Controller)
+After=systemd-modules-load.service systemd-udev-settle.service
+Conflicts=rgds-pad2key.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /usr/local/bin/rgds-gamepad.py
+Restart=always
+RestartSec=1
+
+[Install]
+WantedBy=multi-user.target
