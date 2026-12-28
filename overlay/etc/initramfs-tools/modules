@@ -1,0 +1,7 @@
+# Early KMS / Dual-DSI panel modules for Plymouth on Anbernic RG DS (RK3568)
+rockchipdrm
+dw-mipi-dsi-rockchip
+phy-rockchip-inno-dsidphy
+panel_jadard_jd9365da_h3
+pwm_rockchip
+pwm_bl

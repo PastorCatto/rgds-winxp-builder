@@ -8,6 +8,12 @@ if command -v xrandr >/dev/null 2>&1; then
     xrandr --output DSI-2 --mode 640x480 --pos 0x0 --primary \
            --output DSI-1 --mode 640x480 --pos 0x480 || true
 fi
+# Wait briefly for uinput touch pointers to register in Xorg, then map top & bottom 1:1
+for _ in 1 2 3 4 5; do
+    /usr/local/bin/rgds-map-touch.sh 2>/dev/null || true
+    xinput list --name-only 2>/dev/null | grep -q "rgds-pointer-bottom" && break
+    sleep 0.5
+done
 /usr/local/bin/rgds-map-touch.sh 2>/dev/null || true
 xset s off -dpms s noblank 2>/dev/null || true
 

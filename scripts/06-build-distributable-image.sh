@@ -96,10 +96,17 @@ echo "stage1" > "$MNT/var/lib/rgds-setup/state"
 rm -f "$MNT/root/.not_logged_in_yet"
 
 # Configure silent boot kernel arguments for Plymouth (Boot 1 NTLDR -> Boot 2+ XP Pro) + cma=64M
+# CRITICAL: bootlogo=true & verbosity=0 stop Armbian boot.cmd from injecting splash=verbose!
 if [ -f "$MNT/boot/armbianEnv.txt" ]; then
+    grep -q "^verbosity=" "$MNT/boot/armbianEnv.txt" && \
+        sed -i "s/^verbosity=.*/verbosity=0/" "$MNT/boot/armbianEnv.txt" || \
+        echo "verbosity=0" >> "$MNT/boot/armbianEnv.txt"
+    grep -q "^bootlogo=" "$MNT/boot/armbianEnv.txt" && \
+        sed -i "s/^bootlogo=.*/bootlogo=true/" "$MNT/boot/armbianEnv.txt" || \
+        echo "bootlogo=true" >> "$MNT/boot/armbianEnv.txt"
     grep -q "^console=" "$MNT/boot/armbianEnv.txt" && \
-        sed -i "s/^console=.*/console=serial/" "$MNT/boot/armbianEnv.txt" || \
-        echo "console=serial" >> "$MNT/boot/armbianEnv.txt"
+        sed -i "s/^console=.*/console=both/" "$MNT/boot/armbianEnv.txt" || \
+        echo "console=both" >> "$MNT/boot/armbianEnv.txt"
     EXTRA="quiet splash loglevel=0 logo.nologo vt.global_cursor_default=0 plymouth.ignore-serial-consoles cma=64M"
     if grep -q "^extraargs=" "$MNT/boot/armbianEnv.txt"; then
         sed -i "s|^extraargs=.*|extraargs=${EXTRA}|" "$MNT/boot/armbianEnv.txt"

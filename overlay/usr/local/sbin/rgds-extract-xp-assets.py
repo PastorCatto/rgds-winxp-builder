@@ -219,9 +219,14 @@ fun refresh_callback() {{
 Plymouth.SetRefreshFunction(refresh_callback);
 bar.SetX(x_start);
 """)
-        # Activate theme and rebuild initramfs if plymouth-set-default-theme is present
+        # Update plymouthd.conf directly and rebuild initramfs (uInitrd)
+        os.makedirs("/etc/plymouth", exist_ok=True)
+        with open("/etc/plymouth/plymouthd.conf", "w") as pf:
+            pf.write("[Daemon]\nTheme=rgds-xp-boot\nShowDelay=0\nDeviceTimeout=8\n")
         if shutil.which("plymouth-set-default-theme"):
             subprocess.run(["plymouth-set-default-theme", "-R", "rgds-xp-boot"], check=False)
+        elif shutil.which("update-initramfs"):
+            subprocess.run(["update-initramfs", "-u"], check=False)
 
 
 def main():

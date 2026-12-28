@@ -225,14 +225,29 @@ def main():
             )
 
             # 4. Build box64-wine wrapper & create XP template prefix HEADLESS (avoids Xvfb wineboot SIGKILL!)
+            #    Also clear any auto-mapped dosdevices/h: created by Wine mountmgr (from 15+ stock eMMC partitions)
+            #    right after `wineserver -w` finishes (when mountmgr has exited) so `w4w create` can symlink
+            #    dosdevices/h: -> $HOME without EEXIST (errno 17)!
             set_prog(3, 0.56, 4, "Creating Windows XP Wine prefix (headless)...", "wineboot -u")
             run_as_user(
                 "cd ~/win4wine && "
                 "scripts/box64-wine.sh .local/wine-install .local/wine-box64 --libs /usr/lib/box64-x86_64-linux-gnu && "
                 "sed -i '2i export MALLOC_ARENA_MAX=2' .local/wine-box64/bin/wine .local/wine-box64/bin/wineserver && "
+                "cp .local/wine-box64/bin/wineserver .local/wine-box64/bin/wineserver.real && "
+                "cat > .local/wine-box64/bin/wineserver << 'WRAP'\n"
+                "#!/usr/bin/env bash\n"
+                "\"$(dirname \"$0\")/wineserver.real\" \"$@\"\n"
+                "rc=$?\n"
+                "if [ \"${RGDS_CREATE_CLEAN_H:-0}\" = \"1\" ] && [ \"${1:-}\" = \"-w\" ]; then\n"
+                "    rm -f \"${WINEPREFIX:-}/dosdevices/h:\" \"${WINEPREFIX:-}/dosdevices/H:\" 2>/dev/null || true\n"
+                "fi\n"
+                "exit $rc\n"
+                "WRAP\n"
+                "chmod 755 .local/wine-box64/bin/wineserver && "
                 "rm -rf .local/shells/xp && "
-                "env -u DISPLAY .local/bin/w4w create .local/assets .local/shells/xp "
+                "env -u DISPLAY RGDS_CREATE_CLEAN_H=1 .local/bin/w4w create .local/assets .local/shells/xp "
                 "--home \"$HOME\" --wine .local/wine-box64/bin/wine && "
+                "mv -f .local/wine-box64/bin/wineserver.real .local/wine-box64/bin/wineserver && "
                 "touch .local/shells/xp/.theme-pending"
             )
 
