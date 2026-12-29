@@ -123,6 +123,7 @@ def main():
     lock = threading.Lock()
     step_idx = 2          # 0..4 (2 = Preparing, 3 = Installing Windows, 4 = Finalizing)
     progress = 0.06
+    prog_ceiling = 0.10
     eta_mins = 8
     status_line = "Preparing Win4Wine + Box64 environment..."
     footer_file = "Initializing..."
@@ -166,11 +167,12 @@ def main():
                 wifi_msg = "Connection failed — check password or tap Skip."
                 dlg_mode = "wifi_list"
 
-    def set_prog(s_idx, frac, eta, msg, fn=""):
-        nonlocal step_idx, progress, eta_mins, status_line, footer_file, step_started
+    def set_prog(s_idx, frac, eta, msg, fn="", ceiling=None):
+        nonlocal step_idx, progress, prog_ceiling, eta_mins, status_line, footer_file, step_started
         with lock:
             step_idx = s_idx
-            progress = frac
+            progress = max(progress, frac) if frac < 0.99 else frac
+            prog_ceiling = ceiling if ceiling is not None else min(0.95, progress + 0.08)
             eta_mins = eta
             status_line = msg
             if fn:
@@ -207,19 +209,43 @@ def main():
             subprocess.run(["chown", "-R", f"{SETUP_USER}:{SETUP_USER}", home_dir], check=True)
 
             # 3. Extract XP assets from user ISO into win4wine/.local/assets
-            set_prog(3, 0.38, 5, "Extracting Windows XP SP3 system files...", "w4w extract")
+            set_prog(3, 0.28, 6, "Extracting Windows XP SP3 system files...", "w4w extract", ceiling=0.38)
             env_user = os.environ.copy()
             env_user["HOME"] = home_dir
             env_user["USER"] = SETUP_USER
             env_user.pop("DISPLAY", None)
 
-            def run_as_user(cmd_str):
-                r = subprocess.run(
+            def run_as_user(cmd_str, parse_setup_milestones=False):
+                proc = subprocess.Popen(
                     ["su", "-", SETUP_USER, "-c", cmd_str],
-                    capture_output=True, text=True,
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
                 )
-                if r.returncode != 0:
-                    raise RuntimeError(f"Step failed ({r.returncode}): {(r.stderr or r.stdout)[-240:]}")
+                tail = []
+                assert proc.stdout is not None
+                for raw_line in proc.stdout:
+                    line = raw_line.strip()
+                    if not line:
+                        continue
+                    tail.append(line)
+                    if len(tail) > 20:
+                        tail.pop(0)
+                    if parse_setup_milestones:
+                        low = line.lower()
+                        if "installing what building needs" in low:
+                            set_prog(3, 0.64, 11, "Fallback: installing build tools (Wi-Fi)...", "apt-get build deps", ceiling=0.70)
+                        elif "building .local/bridge" in low:
+                            set_prog(3, 0.70, 6, "Fallback: compiling Win4Wine bridge on-device...", "bridge-wm/build.sh", ceiling=0.78)
+                        elif "theme:" in low:
+                            set_prog(3, 0.79, 3, "Applying Windows XP Luna theme & Start menu...", "Luna theme", ceiling=0.82)
+                        elif "adding the xp explorer additions" in low:
+                            set_prog(3, 0.82, 2, "Installing XP tray, sounds & IE6/WMP...", "xp-additions.sh", ceiling=0.86)
+                        elif "preparing the shell" in low:
+                            set_prog(3, 0.86, 1, "Staging Windows XP shell...", "w4w stage", ceiling=0.89)
+                        elif "greeter" in low and ("install" in low or "lightdm" in low):
+                            set_prog(3, 0.89, 1, "Installing Windows XP Welcome greeter...", "xp-greeter", ceiling=0.91)
+                rc = proc.wait()
+                if rc != 0:
+                    raise RuntimeError(f"Step failed ({rc}): {' | '.join(tail)[-240:]}")
 
             run_as_user(
                 f"cd ~/win4wine && mkdir -p .local/tmp && "
@@ -231,7 +257,7 @@ def main():
             #    eMMC partitions) right after `wineserver -w` finishes (when mountmgr has exited) so `w4w create`
             #    can symlink dosdevices/h: -> $HOME without EEXIST (errno 17), and mountmgr won't reclaim H:!
             #    Use BOX64_RCFILE=/dev/null during Stage 2 so all 100+ `wine reg add` calls run at full Dynarec speed.
-            set_prog(3, 0.56, 4, "Creating Windows XP Wine prefix (headless)...", "wineboot -u")
+            set_prog(3, 0.40, 5, "Creating Windows XP Wine prefix & registry...", "w4w create", ceiling=0.62)
             run_as_user(
                 "cd ~/win4wine && "
                 "rm -rf .local/wine-box64 .local/shells/xp && "
@@ -270,7 +296,7 @@ def main():
             if os.path.exists(fallback_flag):
                 os.unlink(fallback_flag)
 
-            set_prog(3, 0.76, 2, "Installing XP Luna shell & Welcome greeter...", "scripts/setup.sh")
+            set_prog(3, 0.64, 3, "Installing XP Luna shell & Welcome greeter...", "scripts/setup.sh", ceiling=0.88)
             bridge_ok = subprocess.run(
                 [
                     "su", "-", SETUP_USER, "-c",
@@ -288,7 +314,8 @@ def main():
                 try:
                     run_as_user(
                         f"cd ~/win4wine && BOX64_RCFILE=/dev/null scripts/setup.sh --shell xp --media '{ISO_PATH}' "
-                        "--wine-install .local/wine-box64 --greeter --dpi 96 --jobs 2 --box64-libs /usr/lib/box64-x86_64-linux-gnu"
+                        "--wine-install .local/wine-box64 --greeter --dpi 96 --jobs 2 --box64-libs /usr/lib/box64-x86_64-linux-gnu",
+                        parse_setup_milestones=True,
                     )
                 except Exception:
                     used_fallback = True
@@ -297,20 +324,22 @@ def main():
 
             if used_fallback:
                 set_prog(
-                    3, 0.72, 12,
+                    3, 0.63, 12,
                     "Prebuilt bridge fallback: compiling on-device (~10-12 min)...",
                     "bridge-wm/build.sh",
+                    ceiling=0.78,
                 )
                 with open(fallback_flag, "w") as ff:
                     ff.write("Setup automatically rebuilt the Win4Wine bridge from source on-device during Stage 2.\n")
                 run_as_user(
                     f"cd ~/win4wine && rm -f .local/bridge/win4wine-sources && "
                     f"BOX64_RCFILE=/dev/null scripts/setup.sh --shell xp --media '{ISO_PATH}' "
-                    "--wine-install .local/wine-box64 --greeter --dpi 96 --jobs 2 --box64-libs /usr/lib/box64-x86_64-linux-gnu"
+                    "--wine-install .local/wine-box64 --greeter --dpi 96 --jobs 2 --box64-libs /usr/lib/box64-x86_64-linux-gnu",
+                    parse_setup_milestones=True,
                 )
 
             # 6. Apply validated RG DS registry settings (ALSA audio + unified 640x960 UseXRandR=N) & displays
-            set_prog(4, 0.88, 1, "Configuring dual touch, 640x960 & RK817 audio...", "rgds-configure-displays")
+            set_prog(4, 0.91, 1, "Configuring dual touch, 640x960 & RK817 audio...", "rgds-configure-displays", ceiling=0.95)
             run_as_user(
                 'for PFX in ~/win4wine/.local/shared ~/win4wine/.local/shells/xp; do '
                 '  [ -d "$PFX" ] || continue; '
@@ -363,13 +392,18 @@ def main():
     def render():
         with lock:
             s_idx = step_idx
-            prog = progress
-            eta = eta_mins
-            sline = status_line
-            ffile = footer_file
             s_elapsed = int(time.monotonic() - step_started)
             done = install_done
             err = install_error
+            # Smoothly creep progress toward the current step's ceiling during long steps
+            if not done and not err and progress < prog_ceiling:
+                span = prog_ceiling - progress
+                prog = min(prog_ceiling, progress + span * (1.0 - (0.992 ** max(0, s_elapsed))))
+            else:
+                prog = progress
+            eta = eta_mins
+            sline = status_line
+            ffile = footer_file
             dmode = dlg_mode
             nets = list(networks)
             snet = sel_net
