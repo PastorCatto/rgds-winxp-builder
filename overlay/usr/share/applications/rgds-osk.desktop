@@ -1,8 +1,9 @@
 [Desktop Entry]
 Type=Application
-Name=Touch Keyboard & Trackpad
-Comment=RG DS bottom-screen on-screen keyboard and trackpad
-Exec=/usr/local/bin/rgds-osk.py
+Name=Touch Keyboard
+Comment=Toggle the RG DS on-screen keyboard & optional trackpad (L2)
+Exec=/usr/local/bin/rgds-osk.py --toggle
 Icon=input-keyboard
-Categories=Utility;
+Categories=Utility;Accessibility;
 Terminal=false
+StartupNotify=false

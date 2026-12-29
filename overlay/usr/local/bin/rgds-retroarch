@@ -1,5 +1,25 @@
 #!/usr/bin/env bash
-# Launches RetroArch with RG DS gamepad automatically switched to Xbox One Controller mode
-# (disables desktop pad2key while running, restores it cleanly on exit).
+# Launches RetroArch with:
+#  1. RG DS gamepad switched to Xbox One Controller mode (auto-restored on exit)
+#  2. Unified 640x960 monitor active so Nintendo DS spans both screens 1:1 edge-to-edge
+#     (automatically restores Split Dual 640x480 + 640x480 on exit if that was active!)
 export PAN_MESA_DEBUG=noafbc
-exec /usr/local/bin/rgds-xbox-run /usr/bin/retroarch "$@"
+
+WAS_SPLIT=0
+if command -v xrandr >/dev/null 2>&1; then
+    if ! xrandr --listmonitors 2>/dev/null | grep -q 'RGDS'; then
+        WAS_SPLIT=1
+        xrandr --setmonitor RGDS 640/80x960/120+0+0 DSI-2,DSI-1 2>/dev/null || true
+        /usr/local/bin/rgds-map-touch.sh 2>/dev/null || true
+    fi
+fi
+
+restore_display() {
+    if [ "$WAS_SPLIT" -eq 1 ] && command -v xrandr >/dev/null 2>&1; then
+        xrandr --delmonitor RGDS 2>/dev/null || true
+        /usr/local/bin/rgds-map-touch.sh 2>/dev/null || true
+    fi
+}
+trap restore_display EXIT INT TERM
+
+/usr/local/bin/rgds-xbox-run /usr/bin/retroarch "$@"

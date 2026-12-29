@@ -76,9 +76,10 @@ fi
 EOF
 $SUDO chmod 755 /usr/local/bin/rgds-x11-greeter.sh
 
-# 3. Session display hook: stop greeter OSK, set native 1:1 vertical 640x480 stack,
-#    combine into one 640x960 RandR 1.5 logical monitor (so XP shell & Start menu
-#    span smoothly from bottom taskbar up onto the top screen), and map independent touch!
+# 3. Session display hook: stop greeter OSK, set native 1:1 vertical 640x480 stack.
+#    Defaults to Split Dual (DSI-2 top 640x480 + DSI-1 bottom 640x480) so Linux apps
+#    maximize cleanly to a single screen while Wine (UseXRandR=N) keeps XP Explorer
+#    stretching smoothly across 640x960! Respects ~/.config/rgds-display-mode if set.
 $SUDO tee /usr/local/bin/rgds-x11-displays.sh >/dev/null <<EOF
 #!/usr/bin/env bash
 [ -f /run/rgds-osk-greeter.pid ] && kill "\$(cat /run/rgds-osk-greeter.pid)" 2>/dev/null || true
@@ -87,7 +88,11 @@ if command -v xrandr >/dev/null 2>&1; then
     xrandr --delmonitor RGDS 2>/dev/null || true
     xrandr --output "$TOP_OUT" --mode 640x480 --pos 0x0 $([ "$PRIMARY_OUT" = "$TOP_OUT" ] && echo "--primary") \
            --output "$BOT_OUT" --mode 640x480 --pos 0x480 $([ "$PRIMARY_OUT" = "$BOT_OUT" ] && echo "--primary") || true
-    xrandr --setmonitor RGDS 640/80x960/120+0+0 "$TOP_OUT,$BOT_OUT" || true
+    MODE="split"
+    [ -f "\$HOME/.config/rgds-display-mode" ] && MODE="\$(tr -d '[:space:]' < "\$HOME/.config/rgds-display-mode")"
+    if [ "\$MODE" = "unified" ]; then
+        xrandr --setmonitor RGDS 640/80x960/120+0+0 "$TOP_OUT,$BOT_OUT" || true
+    fi
 fi
 /usr/local/bin/rgds-map-touch.sh || true
 EOF
@@ -113,9 +118,12 @@ fi
 if [ "$SESSION_MODE" = "x11" ] && [ -f /usr/share/wayland-sessions/xp-shell-wayland.desktop ]; then
     $SUDO mv /usr/share/wayland-sessions/xp-shell-wayland.desktop /opt/rgds-xp/xp-shell-wayland.desktop.disabled
 fi
-# Hook vertical stacking + 1:1 touch directly into xp-shell-session so X11 always applies it on login
+# Hook vertical stacking + 1:1 touch + XP tray companion directly into xp-shell-session
 if [ -f /usr/local/bin/xp-shell-session ] && ! grep -q "rgds-x11-displays.sh" /usr/local/bin/xp-shell-session; then
     $SUDO sed -i '2i /usr/local/bin/rgds-x11-displays.sh || true' /usr/local/bin/xp-shell-session
+fi
+if [ -f /usr/local/bin/xp-shell-session ] && ! grep -q "rgds-tray.py" /usr/local/bin/xp-shell-session; then
+    $SUDO sed -i '/rgds-x11-displays.sh/a [ -x /usr/local/bin/rgds-tray.py ] && setsid /usr/local/bin/rgds-tray.py </dev/null >/dev/null 2>&1 &' /usr/local/bin/xp-shell-session
 fi
 # Also update user's saved ~/.dmrc so LightDM picks the new default immediately
 rm -f "$HOME/.dmrc"

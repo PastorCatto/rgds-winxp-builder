@@ -1,17 +1,20 @@
 #!/usr/bin/env python3
 """
-RG DS Bottom-Screen On-Screen Keyboard + Relative Trackpad (640x480 @ 0,480).
+RG DS Touch Keyboard & Optional Trackpad (640x480, bottom or top screen).
 
 - Pure X11 + XTest via ctypes (zero GTK/Qt bloat, ~10 MB RAM, works both in
   LightDM greeter and inside the live Windows XP X11 session).
 - Override-redirect window: NEVER steals keyboard focus from the XP Welcome
-  screen password box or from LXTerminal / Notepad / Wine apps!
-- Top strip: Relative Trackpad (drag to move cursor onto the top screen, tap to
-  left-click) + dedicated Left Click & Right Click buttons.
-- Bottom area: Full Windows XP-styled finger-friendly QWERTY keyboard.
+  screen password box, Chromium/YouTube, Firefox, Terminal, or Wine XP apps!
+- Session mode defaults to a spacious full-screen touch keyboard on the bottom
+  screen, with 1-tap titlebar buttons to flip Top/Bottom, toggle an integrated
+  Trackpad + Click strip, or Hide.
+- Supports --toggle (single-instance show/hide), --greeter, --top, --pad.
 """
 import ctypes
 import ctypes.util
+import os
+import signal
 import sys
 import time
 
@@ -32,7 +35,7 @@ MotionNotify = 6
 
 WIN_X, WIN_Y, WIN_W, WIN_H = 0, 480, 640, 480
 
-# Colors (RGB 24-bit TrueColor)
+# Colors (RGB 24-bit TrueColor — Classic Windows XP Luna palette)
 COL_BG = 0xECE9D8          # Classic XP Luna beige-gray
 COL_TITLE = 0x0A246A       # Classic XP titlebar blue
 COL_TITLE_TXT = 0xFFFFFF
@@ -46,6 +49,7 @@ COL_KEY_TXT_ACT = 0xFFFFFF
 COL_HILITE = 0xFFFFFF
 COL_SHADOW = 0x808080
 COL_DARK = 0x404040
+COL_CLOSE = 0xC84632       # XP close button red
 
 # Keyboard layout: list of rows, each item = (normal_label, shifted_label, x11_keysym_name, width_units, is_mod)
 ROWS = [
@@ -119,7 +123,7 @@ ROWS = [
         ("Space", "Space", "space", 5.2, False),
         ("Lt", "Lt", "Left", 1.4, True),
         ("Dn", "Dn", "Down", 1.4, True),
-        ("Rt", "Rt", "Right", 1.5, True),
+        ("Rt", "Rt", "Right", 1.4, True),
     ],
 ]
 
@@ -193,56 +197,113 @@ class XEvent(ctypes.Union):
     ]
 
 
-def main():
-    greeter_mode = "--greeter" in sys.argv
-    x11 = ctypes.CDLL(ctypes.util.find_library("X11"))
-    xtst = ctypes.CDLL(ctypes.util.find_library("Xtst"))
+def load_libs():
+    x11 = ctypes.cdll.LoadLibrary(ctypes.util.find_library("X11") or "libX11.so.6")
+    xtst = ctypes.cdll.LoadLibrary(ctypes.util.find_library("Xtst") or "libXtst.so.6")
 
-    x11.XOpenDisplay.restype = ctypes.c_void_p
     x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+    x11.XOpenDisplay.restype = ctypes.c_void_p
     x11.XDefaultScreen.argtypes = [ctypes.c_void_p]
-    x11.XDisplayWidth.argtypes = [ctypes.c_void_p, ctypes.c_int]
-    x11.XDisplayHeight.argtypes = [ctypes.c_void_p, ctypes.c_int]
-    x11.XRootWindow.restype = ctypes.c_ulong
+    x11.XDefaultScreen.restype = ctypes.c_int
     x11.XRootWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
-    x11.XDefaultVisual.restype = ctypes.c_void_p
-    x11.XDefaultVisual.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    x11.XRootWindow.restype = ctypes.c_ulong
+    x11.XDisplayWidth.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    x11.XDisplayWidth.restype = ctypes.c_int
+    x11.XDisplayHeight.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    x11.XDisplayHeight.restype = ctypes.c_int
     x11.XDefaultDepth.argtypes = [ctypes.c_void_p, ctypes.c_int]
-    x11.XCreateWindow.restype = ctypes.c_ulong
+    x11.XDefaultDepth.restype = ctypes.c_int
+    x11.XDefaultVisual.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    x11.XDefaultVisual.restype = ctypes.c_void_p
     x11.XCreateWindow.argtypes = [
         ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_int,
         ctypes.c_uint, ctypes.c_uint, ctypes.c_uint, ctypes.c_int,
-        ctypes.c_uint, ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(XSetWindowAttributes),
+        ctypes.c_uint, ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(XSetWindowAttributes)
     ]
-    x11.XCreateGC.restype = ctypes.c_void_p
-    x11.XCreateGC.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_void_p]
-    x11.XCreatePixmap.restype = ctypes.c_ulong
+    x11.XCreateWindow.restype = ctypes.c_ulong
+    x11.XMoveWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_int]
     x11.XCreatePixmap.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint]
-    x11.XSetWindowBackgroundPixmap.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong]
-    x11.XClearWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
-    x11.XStoreName.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_char_p]
+    x11.XCreatePixmap.restype = ctypes.c_ulong
+    x11.XCreateGC.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_void_p]
+    x11.XCreateGC.restype = ctypes.c_void_p
     x11.XSetForeground.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong]
     x11.XFillRectangle.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_uint, ctypes.c_uint]
     x11.XDrawLine.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
     x11.XDrawString.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
-    x11.XLoadQueryFont.restype = ctypes.c_void_p
     x11.XLoadQueryFont.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
-    x11.XLoadFont.restype = ctypes.c_ulong
+    x11.XLoadQueryFont.restype = ctypes.c_void_p
     x11.XLoadFont.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+    x11.XLoadFont.restype = ctypes.c_ulong
     x11.XSetFont.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong]
+    x11.XSetWindowBackgroundPixmap.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong]
+    x11.XClearWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
     x11.XMapRaised.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+    x11.XStoreName.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_char_p]
     x11.XNextEvent.argtypes = [ctypes.c_void_p, ctypes.POINTER(XEvent)]
     x11.XFlush.argtypes = [ctypes.c_void_p]
-    x11.XStringToKeysym.restype = ctypes.c_ulong
     x11.XStringToKeysym.argtypes = [ctypes.c_char_p]
-    x11.XKeysymToKeycode.restype = ctypes.c_ubyte
+    x11.XStringToKeysym.restype = ctypes.c_ulong
     x11.XKeysymToKeycode.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
-    x11.XWarpPointer.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_int, ctypes.c_int, ctypes.c_uint, ctypes.c_uint, ctypes.c_int, ctypes.c_int]
+    x11.XKeysymToKeycode.restype = ctypes.c_ubyte
 
     xtst.XTestFakeKeyEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_int, ctypes.c_ulong]
-    xtst.XTestFakeButtonEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_int, ctypes.c_ulong]
     xtst.XTestFakeMotionEvent.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_ulong]
+    xtst.XTestFakeButtonEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_int, ctypes.c_ulong]
+    return x11, xtst
 
+
+def pid_file_path():
+    rt = os.environ.get("XDG_RUNTIME_DIR") or f"/tmp/rgds-osk-{os.getuid()}"
+    os.makedirs(rt, exist_ok=True)
+    return os.path.join(rt, "rgds-osk.pid")
+
+
+def kill_existing():
+    pf = pid_file_path()
+    try:
+        pid = int(open(pf).read().strip())
+        if pid != os.getpid():
+            os.kill(pid, signal.SIGTERM)
+            try:
+                os.unlink(pf)
+            except OSError:
+                pass
+            return True
+    except Exception:
+        try:
+            os.unlink(pf)
+        except OSError:
+            pass
+    return False
+
+
+def main():
+    args = set(sys.argv[1:])
+    greeter_mode = "--greeter" in args
+    toggle_mode = "--toggle" in args
+    start_top = "--top" in args
+    show_trackpad = ("--pad" in args) and not greeter_mode
+
+    if not greeter_mode:
+        killed = kill_existing()
+        if toggle_mode and killed:
+            sys.exit(0)
+        pf = pid_file_path()
+        with open(pf, "w") as f:
+            f.write(f"{os.getpid()}\n")
+
+        def _cleanup(signum, frame):
+            try:
+                if os.path.exists(pf) and open(pf).read().strip() == str(os.getpid()):
+                    os.unlink(pf)
+            except Exception:
+                pass
+            sys.exit(0)
+
+        signal.signal(signal.SIGTERM, _cleanup)
+        signal.signal(signal.SIGINT, _cleanup)
+
+    x11, xtst = load_libs()
     d = None
     for _ in range(30):
         d = x11.XOpenDisplay(None)
@@ -258,8 +319,9 @@ def main():
     scr_h = x11.XDisplayHeight(d, scr)
     win_w = scr_w if scr_w >= 320 else WIN_W
     win_h = (scr_h // 2) if scr_h >= 640 else (scr_h if scr_h >= 240 else WIN_H)
+    on_top = start_top and not greeter_mode
     win_x = 0
-    win_y = scr_h - win_h
+    win_y = 0 if on_top else (scr_h - win_h)
 
     attrs = XSetWindowAttributes()
     attrs.override_redirect = 1
@@ -276,15 +338,10 @@ def main():
     pm = x11.XCreatePixmap(d, root, win_w, win_h, depth)
     gc = x11.XCreateGC(d, pm, 0, None)
 
-    # Safely probe fonts via XLoadQueryFont (returns NULL instead of crashing with BadName)
     font_char_w = 8
     font_ascent = 10
     font_candidates = (
         (b"10x20", 10, 14),
-        (b"9x15bold", 9, 12),
-        (b"8x13bold", 8, 10),
-        (b"fixed", 6, 10),
-    ) if greeter_mode else (
         (b"9x15bold", 9, 12),
         (b"8x13bold", 8, 10),
         (b"fixed", 6, 10),
@@ -299,39 +356,46 @@ def main():
                 font_ascent = asc
             break
 
-    # Precompute key rectangles dynamically to fit win_w x win_h.
-    # In --greeter (login) mode, use the entire bottom screen as a pure keyboard (no trackpad).
-    show_trackpad = not greeter_mode
-    keys = []
-    title_h = 26
-    pad_h = int((win_h - title_h) * 0.30) if show_trackpad else 0
-    kb_top = (title_h + pad_h + 10) if show_trackpad else (title_h + 8)
-    gap = 4 if show_trackpad else 6
-    margin_x = 6
-    row_h = max(36, (win_h - kb_top - 8 - gap * (len(ROWS) - 1)) // len(ROWS))
-    usable_w = win_w - 2 * margin_x
-    for r_idx, row in enumerate(ROWS):
-        total_u = sum(item[3] for item in row)
-        x_cur = float(margin_x)
-        y_top = kb_top + r_idx * (row_h + gap)
-        for idx, (lbl, slbl, ksym, units, is_mod) in enumerate(row):
-            w_px = (usable_w - gap * (len(row) - 1)) * (units / total_u)
-            x1 = int(round(x_cur))
-            x2 = int(round(x_cur + w_px))
-            keys.append({
-                "x": x1, "y": y_top, "w": max(20, x2 - x1), "h": row_h,
-                "lbl": lbl, "slbl": slbl, "ksym": ksym, "is_mod": is_mod,
-            })
-            x_cur += w_px + gap
+    title_h = 28
+    CLOSE_RECT = (win_w - 64, 3, 58, 22)
+    PAD_TOGGLE_RECT = (win_w - 144, 3, 74, 22)
+    POS_TOGGLE_RECT = (win_w - 216, 3, 66, 22)
 
-    # Trackpad & mouse buttons (session mode only)
-    btn_w = max(130, int(win_w * 0.22))
-    pad_w = win_w - btn_w - 24
-    btn_h = (pad_h - 6) // 2
-    PAD_RECT = (8, title_h + 4, pad_w, pad_h)
-    LBTN_RECT = (16 + pad_w, title_h + 4, btn_w, btn_h)
-    RBTN_RECT = (16 + pad_w, title_h + 4 + btn_h + 6, btn_w, pad_h - btn_h - 6)
-    CLOSE_RECT = (win_w - 76, 3, 70, 20)
+    keys = []
+    PAD_RECT = (0, 0, 0, 0)
+    LBTN_RECT = (0, 0, 0, 0)
+    RBTN_RECT = (0, 0, 0, 0)
+
+    def build_layout():
+        nonlocal keys, PAD_RECT, LBTN_RECT, RBTN_RECT
+        keys = []
+        pad_h = int((win_h - title_h) * 0.28) if show_trackpad else 0
+        kb_top = (title_h + pad_h + 10) if show_trackpad else (title_h + 8)
+        gap = 4 if show_trackpad else 6
+        margin_x = 6
+        row_h = max(36, (win_h - kb_top - 8 - gap * (len(ROWS) - 1)) // len(ROWS))
+        usable_w = win_w - 2 * margin_x
+        for r_idx, row in enumerate(ROWS):
+            total_u = sum(item[3] for item in row)
+            x_cur = float(margin_x)
+            y_top = kb_top + r_idx * (row_h + gap)
+            for lbl, slbl, ksym, units, is_mod in row:
+                w_px = (usable_w - gap * (len(row) - 1)) * (units / total_u)
+                x1 = int(round(x_cur))
+                x2 = int(round(x_cur + w_px))
+                keys.append({
+                    "x": x1, "y": y_top, "w": max(20, x2 - x1), "h": row_h,
+                    "lbl": lbl, "slbl": slbl, "ksym": ksym, "is_mod": is_mod,
+                })
+                x_cur += w_px + gap
+        btn_w = max(130, int(win_w * 0.22))
+        pad_w = win_w - btn_w - 24
+        btn_h = max(20, (pad_h - 6) // 2)
+        PAD_RECT = (8, title_h + 4, pad_w, pad_h)
+        LBTN_RECT = (16 + pad_w, title_h + 4, btn_w, btn_h)
+        RBTN_RECT = (16 + pad_w, title_h + 4 + btn_h + 6, btn_w, max(20, pad_h - btn_h - 6))
+
+    build_layout()
 
     # State
     shift_on = False
@@ -340,7 +404,7 @@ def main():
     alt_on = False
     pressed_key = None
 
-    # Virtual cursor on TOP screen (controlled smoothly by bottom trackpad!)
+    # Virtual cursor on opposite screen when trackpad is active
     cur_x, cur_y = float(win_w // 2), float(win_h // 2)
     pad_active = False
     pad_last_x, pad_last_y = 0, 0
@@ -366,7 +430,7 @@ def main():
     def draw_centered(x, y, w, h, text, color):
         b = text.encode("ascii", "replace")
         tw = len(b) * font_char_w
-        tx = x + max(4, (w - tw) // 2)
+        tx = x + max(3, (w - tw) // 2)
         ty = y + (h + font_ascent) // 2
         x11.XSetForeground(d, gc, color)
         x11.XDrawString(d, pm, gc, tx, ty, b, len(b))
@@ -378,17 +442,21 @@ def main():
         # XP Titlebar
         x11.XSetForeground(d, gc, COL_TITLE)
         x11.XFillRectangle(d, pm, gc, 0, 0, win_w, title_h)
-        title = b"RG DS Touch Keyboard" if not show_trackpad else b"RG DS Touch Keyboard & Trackpad (Top Screen Cursor)"
+        title = b"RG DS Touch Keyboard" if greeter_mode else b"RG DS Touch Keyboard (L2 to Hide)"
         x11.XSetForeground(d, gc, COL_TITLE_TXT)
-        x11.XDrawString(d, pm, gc, 10, 18, title, len(title))
+        x11.XDrawString(d, pm, gc, 10, 19, title, len(title))
         if not greeter_mode:
-            draw_bevel(*CLOSE_RECT, COL_KEY_MOD, False)
-            draw_centered(*CLOSE_RECT, "Close", COL_KEY_TXT)
+            draw_bevel(*POS_TOGGLE_RECT, COL_KEY_MOD, False)
+            draw_centered(*POS_TOGGLE_RECT, "Bot" if on_top else "Top", COL_KEY_TXT)
+            draw_bevel(*PAD_TOGGLE_RECT, COL_KEY_ACTIVE if show_trackpad else COL_KEY_MOD, show_trackpad)
+            draw_centered(*PAD_TOGGLE_RECT, "-Pad" if show_trackpad else "+Pad", COL_KEY_TXT_ACT if show_trackpad else COL_KEY_TXT)
+            draw_bevel(*CLOSE_RECT, COL_CLOSE, False)
+            draw_centered(*CLOSE_RECT, "Hide", COL_TITLE_TXT)
 
-        # Trackpad surface (session mode only)
+        # Trackpad surface (optional)
         if show_trackpad:
             draw_bevel(*PAD_RECT, COL_PAD_BG, sunken=True)
-            draw_centered(*PAD_RECT, "TRACKPAD (Drag to aim top screen, tap to click)", 0x99B4D1)
+            draw_centered(*PAD_RECT, "TRACKPAD (Drag to move cursor, tap to click)", 0x99B4D1)
             draw_bevel(*LBTN_RECT, COL_KEY, False)
             draw_centered(*LBTN_RECT, "Left Click", COL_KEY_TXT)
             draw_bevel(*RBTN_RECT, COL_KEY, False)
@@ -443,12 +511,13 @@ def main():
         ctrl_on = False
         alt_on = False
 
-    def move_top_cursor(x, y):
-        xtst.XTestFakeMotionEvent(d, scr, int(x), int(y), 0)
+    def move_target_cursor(x, y):
+        y_off = (scr_h - win_h) if on_top else 0
+        xtst.XTestFakeMotionEvent(d, scr, int(x), int(y + y_off), 0)
         x11.XFlush(d)
 
-    def click_top(button):
-        move_top_cursor(cur_x, cur_y)
+    def click_target(button):
+        move_target_cursor(cur_x, cur_y)
         xtst.XTestFakeButtonEvent(d, button, 1, 0)
         xtst.XTestFakeButtonEvent(d, button, 0, 0)
         x11.XFlush(d)
@@ -463,8 +532,25 @@ def main():
             redraw()
         elif ev.type == ButtonPress and ev.xbutton.button == 1:
             px, py = ev.xbutton.x, ev.xbutton.y
-            if not greeter_mode and in_rect(px, py, CLOSE_RECT):
-                sys.exit(0)
+            if not greeter_mode:
+                if in_rect(px, py, CLOSE_RECT):
+                    try:
+                        os.unlink(pid_file_path())
+                    except OSError:
+                        pass
+                    sys.exit(0)
+                if in_rect(px, py, POS_TOGGLE_RECT):
+                    on_top = not on_top
+                    win_y = 0 if on_top else (scr_h - win_h)
+                    x11.XMoveWindow(d, win, win_x, win_y)
+                    x11.XMapRaised(d, win)
+                    redraw()
+                    continue
+                if in_rect(px, py, PAD_TOGGLE_RECT):
+                    show_trackpad = not show_trackpad
+                    build_layout()
+                    redraw()
+                    continue
             if show_trackpad:
                 if in_rect(px, py, PAD_RECT):
                     pad_active = True
@@ -496,7 +582,6 @@ def main():
                     break
         elif ev.type == MotionNotify and pad_active:
             px, py = ev.xmotion.x, ev.xmotion.y
-            # Ignore our own synthetic XTest warp events aimed at the top screen (y < 0)
             if not in_rect(px, py, PAD_RECT):
                 continue
             dx = (px - pad_last_x) * 1.4
@@ -506,16 +591,16 @@ def main():
             pad_last_x, pad_last_y = px, py
             cur_x = max(0.0, min(float(win_w - 1), cur_x + dx))
             cur_y = max(0.0, min(float(win_h - 1), cur_y + dy))
-            move_top_cursor(cur_x, cur_y)
+            move_target_cursor(cur_x, cur_y)
         elif ev.type == ButtonRelease and ev.xbutton.button == 1:
             if pending_click_btn:
                 btn = pending_click_btn
                 pending_click_btn = 0
-                click_top(btn)
+                click_target(btn)
             if pad_active:
                 pad_active = False
                 if not pad_moved:
-                    click_top(1)
+                    click_target(1)
             if pressed_key is not None:
                 pressed_key = None
                 redraw()

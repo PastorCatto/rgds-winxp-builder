@@ -145,21 +145,23 @@ def finalize_system(display_name, password, pic_name, unified_mode):
         shutil.copy2(pic_src, f"/var/lib/AccountsService/icons/{BASE_USER}")
         os.chmod(f"/var/lib/AccountsService/icons/{BASE_USER}", 0o644)
 
-    # Apply Unified 640x960 vs Split Dual 640x480 display choice
-    use_xrandr = "N" if unified_mode else "Y"
+    # Keep Wine UseXRandR=N so XP Explorer & Start Menu span cleanly without low-res warnings,
+    # while X11 RandR honors ~/.config/rgds-display-mode ("split" = 2x 640x480, "unified" = 640x960).
     subprocess.run(
         ["su", "-", BASE_USER, "-c",
-         f'for PFX in ~/win4wine/.local/shared ~/win4wine/.local/shells/xp; do '
-         f'  [ -d "$PFX" ] || continue; '
-         f'  env -u DISPLAY WINEPREFIX="$PFX" ~/win4wine/.local/wine-box64/bin/wine reg add '
-         f'    "HKCU\\\\Software\\\\Wine\\\\X11 Driver" /v UseXRandR /t REG_SZ /d {use_xrandr} /f >/dev/null 2>&1 || true; '
-         f'done'],
+         'for PFX in ~/win4wine/.local/shared ~/win4wine/.local/shells/xp; do '
+         '  [ -d "$PFX" ] || continue; '
+         '  env -u DISPLAY WINEPREFIX="$PFX" ~/win4wine/.local/wine-box64/bin/wine reg add '
+         '    "HKCU\\\\Software\\\\Wine\\\\X11 Driver" /v UseXRandR /t REG_SZ /d N /f >/dev/null 2>&1 || true; '
+         'done'],
         check=False,
     )
-    if not unified_mode and os.path.exists("/usr/local/bin/rgds-x11-displays.sh"):
-        txt = open("/usr/local/bin/rgds-x11-displays.sh").read()
-        txt = re.sub(r"^\s*xrandr --setmonitor RGDS.*$", "", txt, flags=re.MULTILINE)
-        open("/usr/local/bin/rgds-x11-displays.sh", "w").write(txt)
+    cfg_dir = os.path.join(f"/home/{BASE_USER}", ".config")
+    os.makedirs(cfg_dir, exist_ok=True)
+    mode_file = os.path.join(cfg_dir, "rgds-display-mode")
+    with open(mode_file, "w") as f:
+        f.write("unified\n" if unified_mode else "split\n")
+    subprocess.run(["chown", "-R", f"{BASE_USER}:{BASE_USER}", cfg_dir], check=False)
 
     subprocess.run(["alsactl", "store"], stderr=subprocess.DEVNULL, check=False)
     with open(STATE_FILE, "w") as f:
@@ -209,7 +211,7 @@ def main():
 
     # Wizard state: step 0=Welcome/Audio, 1=Wi-Fi, 2=Account/Avatar, 3=Thank You
     step = 0
-    unified_mode = True
+    unified_mode = False
     fallback_note = ""
     if os.path.exists("/var/lib/rgds-setup/stage2-fallback.txt"):
         try:
@@ -297,8 +299,8 @@ def main():
 
             c1, c2 = (34, 100, 314, 190), (328, 100, 606, 190)
             for rect, sel, title, desc in [
-                (c1, unified_mode, "Unified 640x960 (Recommended)", "Start Menu stretches up onto the top screen with zero low-res warnings."),
-                (c2, not unified_mode, "Split Dual 640x480", "Separate top & bottom monitors; windows maximize to a single screen."),
+                (c1, unified_mode, "Unified 640x960", "Single tall desktop canvas across both stacked screens."),
+                (c2, not unified_mode, "Split Dual 640x480 (Rec.)", "Apps see 2 screens (maximize to 1 screen); switchable in tray."),
             ]:
                 db.rounded_rectangle(rect, radius=5, fill=(238, 244, 255) if sel else (214, 228, 252),
                                      outline=(255, 168, 48) if sel else (130, 160, 225), width=3 if sel else 1)
@@ -485,7 +487,7 @@ def main():
                 if step == 0:
                     if ui.in_rect(x, by, (34, 100, 314, 190)):
                         music.click()
-                        unified_mode = True
+                        unified_mode = False
                         render()
                     elif ui.in_rect(x, by, (328, 100, 606, 190)):
                         music.click()

@@ -31,6 +31,9 @@ MODE_FILE = "/run/rgds-gamepad-mode"
 SRC_NAMES = {"gpio-keys-control", "adc-joystick", "adc-keys-home"}
 
 # Desktop mode keyboard mappings (matches Nintendo DS printed labels: A/Right=Enter, B/Bottom=Esc)
+# Shoulder hotkeys are handled globally by rgds-tray.py:
+#   L1=F13 (Snap Window Top), R1=F14 (Snap Window Bottom),
+#   L2=F15 (Toggle Touch Keyboard), R2=F16 (Span Window Both Screens)
 DESK_MAP = {
     e.BTN_DPAD_UP: e.KEY_UP,
     e.BTN_DPAD_DOWN: e.KEY_DOWN,
@@ -41,6 +44,10 @@ DESK_MAP = {
     e.BTN_EAST: e.KEY_ENTER,    # A (Right)  -> Enter / Confirm
     e.BTN_SOUTH: e.KEY_ESC,     # B (Bottom) -> Esc / Cancel
     e.BTN_WEST: e.KEY_HOME,
+    e.BTN_TL: e.KEY_F13,        # L1 -> Send Active Window to Top Screen
+    e.BTN_TR: e.KEY_F14,        # R1 -> Send Active Window to Bottom Screen
+    e.BTN_TL2: e.KEY_F15,       # L2 -> Toggle Touch Keyboard
+    e.BTN_TR2: e.KEY_F16,       # R2 -> Span Active Window Across Both Screens
 }
 DESK_COMBO = {
     e.BTN_MODE: (e.KEY_LEFTALT, e.KEY_TAB),     # HOME -> Alt+Tab
