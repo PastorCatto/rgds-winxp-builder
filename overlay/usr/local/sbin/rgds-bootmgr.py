@@ -30,7 +30,8 @@ _spec.loader.exec_module(ui)
 XSESSIONS = "/usr/share/xsessions"
 LOGIN_SESSION_FILE = "/etc/win4wine/login-session"
 LIGHTDM_CONF = "/etc/lightdm/lightdm.conf.d/95-xp-greeter.conf"
-XP_ASSETS = "/var/lib/rgds-setup/assets"
+ACTIVE_BOOT_OS_FILE = "/var/lib/rgds-setup/active-boot-os"
+BOOT_ONCE_FILE = "/var/lib/rgds-setup/boot-once"
 BOOT_COUNTDOWN = 6
 
 # Colors — authentic Windows Vista/7 BOOTMGR VGA palette
@@ -161,67 +162,26 @@ def apply_session_choice(session_name):
         pass
 
 
-def play_boot_transition(win, key):
-    """Brief authentic boot splash transition matching the chosen Windows edition."""
-    f_big = load_mono(22)
-    f_sm = load_mono(12)
-    if key == "win7":
-        # Authentic Windows 7 "Starting Windows" glowing 4-color orb animation
-        colors = [
-            (242, 80, 34),   # Red
-            (127, 186, 0),   # Green
-            (0, 164, 239),   # Blue
-            (255, 185, 0),   # Yellow
-        ]
-        for step in range(28):
-            t = step / 27.0
-            top = Image.new("RGB", (640, 480), (0, 0, 0))
-            bot = Image.new("RGB", (640, 480), (0, 0, 0))
-            dt = ImageDraw.Draw(top)
-            cx, cy = 320, 190
-            # Swirling glowing orbs converging into the 4-pane Windows 7 flag
-            converge = max(0.0, 1.0 - t * 1.45)
-            glow = int(min(1.0, t * 2.2) * 255)
-            offsets = [(-22, -20), (22, -20), (-22, 20), (22, 20)]
-            for idx, ((ox, oy), col) in enumerate(zip(offsets, colors)):
-                ang = (1.0 - t) * 4.5 + idx * (math.pi / 2.0)
-                px = int(cx + ox * (1.0 - converge * 0.3) + math.cos(ang) * 70 * converge)
-                py = int(cy + oy * (1.0 - converge * 0.3) + math.sin(ang) * 70 * converge)
-                r_outer = 24 if converge < 0.2 else 18
-                # Soft halo
-                c_dim = tuple(int(c * glow / 600) for c in col)
-                c_mid = tuple(int(c * glow / 320) for c in col)
-                c_hi = tuple(int(min(255, c * glow / 230)) for c in col)
-                dt.ellipse((px - r_outer, py - r_outer, px + r_outer, py + r_outer), fill=c_dim)
-                dt.ellipse((px - 15, py - 15, px + 15, py + 15), fill=c_mid)
-                dt.rounded_rectangle((px - 12, py - 11, px + 12, py + 11), radius=4, fill=c_hi)
-            fade_txt = int(min(1.0, t * 1.8) * 235)
-            dt.text((216, 286), "Starting Windows", font=f_big, fill=(fade_txt, fade_txt, fade_txt))
-            dt.text((196, 444), "© Microsoft Corporation", font=f_sm, fill=(fade_txt // 2, fade_txt // 2, fade_txt // 2))
-            win.blit_pair(top, bot)
-            time.sleep(0.055)
-    elif key == "xp":
-        # Classic Windows XP Professional boot splash using user's ISO assets if present
-        bg_path = os.path.join(XP_ASSETS, "boot", "xp_boot_bg.png")
-        bar_path = os.path.join(XP_ASSETS, "boot", "xp_boot_bar.png")
-        bg_img = Image.open(bg_path).convert("RGB").resize((640, 480)) if os.path.exists(bg_path) else None
-        bar_img = Image.open(bar_path).convert("RGB") if os.path.exists(bar_path) else None
-        bot = Image.new("RGB", (640, 480), (0, 0, 0))
-        for step in range(22):
-            top = bg_img.copy() if bg_img else Image.new("RGB", (640, 480), (0, 0, 0))
-            dt = ImageDraw.Draw(top)
-            if not bg_img:
-                dt.text((185, 200), "Windows XP Professional", font=f_big, fill=(235, 235, 235))
-            bx = 235 + (step % 20) * 8
-            for k in range(3):
-                cx = bx + k * 8
-                if 259 <= cx <= 377:
-                    if bar_img:
-                        top.paste(bar_img, (cx, 354))
-                    else:
-                        dt.rectangle((cx, 354, cx + 6, 366), fill=(68, 128, 245))
-            win.blit_pair(top, bot)
-            time.sleep(0.075)
+def swap_uinitrd_if_needed(key):
+    """Swap /boot/uInitrd to uInitrd-<key> when present so the chosen OS plays its
+    real Microsoft Plymouth boot animation on reboot. Returns True if a reboot is needed."""
+    cur_os = ""
+    try:
+        cur_os = open(ACTIVE_BOOT_OS_FILE).read().strip()
+    except OSError:
+        pass
+    target_initrd = f"/boot/uInitrd-{key}"
+    os.makedirs(os.path.dirname(ACTIVE_BOOT_OS_FILE), exist_ok=True)
+    with open(ACTIVE_BOOT_OS_FILE, "w") as f:
+        f.write(key + "\n")
+    if os.path.exists(target_initrd):
+        if cur_os != key:
+            subprocess.run(["cp", "-f", target_initrd, "/boot/uInitrd"], check=False)
+            with open(BOOT_ONCE_FILE, "w") as f:
+                f.write(key + "\n")
+            subprocess.run(["sync"], check=False)
+            return True
+    return False
 
 
 def main():
@@ -413,7 +373,16 @@ def main():
         return
 
     apply_session_choice(chosen["session"])
-    play_boot_transition(win, chosen["key"])
+    need_reboot = swap_uinitrd_if_needed(chosen["key"])
+    if need_reboot:
+        top = Image.new("RGB", (640, 480), BG)
+        bot = Image.new("RGB", (640, 480), BG)
+        dt = ImageDraw.Draw(top)
+        dt.text((22, 215), f"Restarting to load {chosen['label']}...", font=f_item, fill=TXT_BRIGHT)
+        win.blit_pair(top, bot)
+        time.sleep(0.35)
+        subprocess.run(["systemctl", "reboot"], check=False)
+        time.sleep(10)
 
 
 if __name__ == "__main__":

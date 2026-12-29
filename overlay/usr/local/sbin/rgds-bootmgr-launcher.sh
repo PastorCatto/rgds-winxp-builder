@@ -1,12 +1,19 @@
 #!/usr/bin/env bash
 # Launches Windows Boot Manager (BOOTMGR) right before LightDM when 2+ Win4Wine
-# shells are installed (e.g., Windows 7 + Windows XP). Exits immediately (<10ms)
-# on single-OS installs so there is zero boot delay.
+# shells are installed (e.g., Windows 7 + Windows XP).
+# - Exits immediately (<10ms) on single-OS installs.
+# - Also exits immediately if /var/lib/rgds-setup/boot-once is present (meaning
+#   BOOTMGR just switched uInitrd & rebooted to play the chosen OS's real
+#   Plymouth boot animation and go straight into its matching Logon Screen!).
 set -u
 
-# Skip during Stage 1/2/3 first-boot setup
 STATE="$(cat /var/lib/rgds-setup/state 2>/dev/null || echo "")"
 [ "$STATE" = "done" ] || exit 0
+
+if [ -f /var/lib/rgds-setup/boot-once ]; then
+    rm -f /var/lib/rgds-setup/boot-once
+    exit 0
+fi
 
 # Only show BOOTMGR when 2 or more Win4Wine shells are installed
 COUNT=0

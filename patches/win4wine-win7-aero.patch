@@ -1,4 +1,4 @@
-From 929f0c9acbcdc45e4f22ea4919fc4c2641b22938 Mon Sep 17 00:00:00 2001
+From 8cbfb506f9bd388648d346eed338266fa2d8c0d8 Mon Sep 17 00:00:00 2001
 From: RG DS WinXP Builder <builder@rgds-winxp.local>
 Date: Tue, 29 Dec 2026 15:09:02 -0700
 Subject: [PATCH] win7: add X11 Aero glass compositing in frames.c and toggle
@@ -1055,7 +1055,7 @@ index caf7183..22d671a 100644
              break;
          case ID_SWITCH:
 diff --git a/session/supervisor.c b/session/supervisor.c
-index ce081f1..7150fa9 100644
+index ce081f1..d478868 100644
 --- a/session/supervisor.c
 +++ b/session/supervisor.c
 @@ -95,6 +95,7 @@ static struct {
@@ -1108,16 +1108,16 @@ index ce081f1..7150fa9 100644
          p = spawn(command, "frames");
          g_strfreev(command);
      } else
-@@ -2370,6 +2393,9 @@ static void setup(const char *config_path)
-     if (window_snap(S.config))
-         S.env = env_set(S.env, "WIN4WINE_WINDOW_SNAP", "1");
-     S.tear_free = tear_free(S.config);
+@@ -2462,6 +2485,9 @@ static void setup(const char *config_path)
+      * greeter/shell-lock.c. */
+     S.win7 = S.shell->name && !strcmp(S.shell->name, "win7");
+     S.win2k = S.shell->name && !strcmp(S.shell->name, "win2k");
 +    S.aero_glass = aero_glass(S.config);
 +    if (S.aero_glass)
 +        S.env = env_set(S.env, "WIN4WINE_COMPOSITED", "1");
-     Json *im = json_get(S.config, "input_method");
-     if (im && im->type != J_NULL && !(im->type == J_STRING && !strcmp(im->string, "fcitx5")))
-         fatal("Unsupported input_method");
+     S.guarded = true;
+     /* On Wayland only the permission prompt: an X client neither knows when the
+      * user is idle nor can lock the screen there. */
 diff --git a/w4w/internal/setuptool/aero_test.go b/w4w/internal/setuptool/aero_test.go
 new file mode 100644
 index 0000000..0861f33
