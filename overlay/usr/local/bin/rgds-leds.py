@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Anbernic RG DS Physical Indicator LED Daemon (Battery % + Wi-Fi Activity).
+Anbernic RG DS Physical Indicator LED Daemon (Battery % + DS-Style Wi-Fi LED).
 
 Verified physical light-pipe diode wiring on Anbernic RG DS (RK3568):
   - TOP light pipe (bi-color Green + Red PWM):
@@ -13,10 +13,10 @@ Verified physical light-pipe diode wiring on Anbernic RG DS (RK3568):
           < 8%   : Blinking Red (critical)
           Charging: Gentle breathing pulse of the current battery % color
   - BOTTOM light pipe (single-color Amber PWM):
-      * amber:charging (0..255 PWM, kernel mac80211 `phy0tpt` trigger)
-      * Wi-Fi connected    : kernel `phy0tpt` (steady Amber, blinks with real TX/RX activity!)
-      * Wi-Fi disconnected : OFF (trigger=none, brightness=0)
-      * Wi-Fi disabled     : OFF (trigger=none, brightness=0)
+      * amber:charging (0..255 PWM) — Nintendo DS-style Wi-Fi indicator:
+          Wi-Fi connected & idle : Solid steady Amber (170)
+          Wi-Fi TX/RX activity   : Crisp rapid DS-style flicker (255 <-> 18)
+          Wi-Fi disconnected/off : OFF (0)
 """
 import subprocess
 import time
@@ -30,6 +30,8 @@ CHG_ONLINE = "/sys/class/power_supply/rk817-charger/online"
 WLAN_OPER = "/sys/class/net/wlan0/operstate"
 WLAN_CARRIER = "/sys/class/net/wlan0/carrier"
 WLAN_FLAGS = "/sys/class/net/wlan0/flags"
+WLAN_RX = "/sys/class/net/wlan0/statistics/rx_packets"
+WLAN_TX = "/sys/class/net/wlan0/statistics/tx_packets"
 
 
 def read_str(path, default=""):
@@ -37,6 +39,14 @@ def read_str(path, default=""):
         with open(path, "r") as f:
             return f.read().strip()
     except OSError:
+        return default
+
+
+def read_int(path, default=0):
+    s = read_str(path, "")
+    try:
+        return int(s)
+    except ValueError:
         return default
 
 
@@ -80,23 +90,36 @@ def wifi_connected():
 
 
 def main():
-    # Take manual PWM ownership of top bi-color (green + red) LED
-    set_trigger(LED_TOP_GREEN, "none")
-    set_trigger(LED_TOP_RED, "none")
+    # Take direct PWM ownership of all 3 diodes
+    for led in (LED_TOP_GREEN, LED_TOP_RED, LED_BOT_AMBER):
+        set_trigger(led, "none")
 
     tick = 0
+    last_bat_check = 0.0
     last_wifi_check = 0.0
-    wifi_up = None
+    cap = 100
+    charging = False
+    wifi_up = False
+    prev_pkts = read_int(WLAN_RX) + read_int(WLAN_TX)
+    last_active_t = 0.0
+    flicker_on = False
 
     while True:
         now = time.monotonic()
-        cap_s = read_str(BAT_CAP, "100")
-        cap = int(cap_s) if cap_s.isdigit() else 100
-        charging = read_str(CHG_ONLINE, "0") == "1"
 
-        # --- TOP LED (bi-color Green + Red): Battery % color gradient ---
+        # Refresh battery + Wi-Fi link status every 1.5s
+        if now - last_bat_check >= 1.5:
+            cap = read_int(BAT_CAP, 100)
+            charging = read_str(CHG_ONLINE, "0") == "1"
+            last_bat_check = now
+
+        if now - last_wifi_check >= 1.5:
+            wifi_up = wifi_connected()
+            last_wifi_check = now
+
+        # --- TOP LED (bi-color Green + Red): Battery % multi-color gradient ---
         if charging:
-            phase = tick % 12
+            phase = (tick // 3) % 12
             pulse = 0.50 + 0.50 * (phase / 5.0 if phase < 6 else (11 - phase) / 5.0)
         else:
             pulse = 1.0
@@ -114,30 +137,31 @@ def main():
             g_val = int((180 - 145 * t) * pulse)
             r_val = int(245 * pulse)
         elif cap >= 8:
-            # Low battery: solid Red
             g_val, r_val = 0, int(255 * pulse)
         else:
             # Critical < 8%: rapid blinking Red
-            g_val, r_val = 0, (255 if (tick % 2 == 0) else 0)
+            g_val, r_val = 0, (255 if ((tick // 3) % 2 == 0) else 0)
 
         set_brightness(LED_TOP_GREEN, g_val)
         set_brightness(LED_TOP_RED, r_val)
 
-        # --- BOTTOM LED (Amber): Wi-Fi activity blink when connected, OFF when disconnected ---
-        if now - last_wifi_check >= 1.5:
-            cur_up = wifi_connected()
-            if cur_up != wifi_up:
-                wifi_up = cur_up
-                if wifi_up:
-                    # Kernel mac80211 throughput trigger: blinks live with real TX/RX packets!
-                    set_trigger(LED_BOT_AMBER, "phy0tpt")
-                else:
-                    set_trigger(LED_BOT_AMBER, "none")
-                    set_brightness(LED_BOT_AMBER, 0)
-            last_wifi_check = now
+        # --- BOTTOM LED (Amber): Nintendo DS Wi-Fi LED (steady idle, flicker on traffic, OFF disconnected) ---
+        if not wifi_up:
+            set_brightness(LED_BOT_AMBER, 0)
+            flicker_on = False
+        else:
+            cur_pkts = read_int(WLAN_RX) + read_int(WLAN_TX)
+            if cur_pkts != prev_pkts:
+                prev_pkts = cur_pkts
+                last_active_t = now
+            if now - last_active_t < 0.25:
+                flicker_on = not flicker_on
+                set_brightness(LED_BOT_AMBER, 255 if flicker_on else 18)
+            else:
+                set_brightness(LED_BOT_AMBER, 170)
 
         tick += 1
-        time.sleep(0.5)
+        time.sleep(0.12)
 
 
 if __name__ == "__main__":
