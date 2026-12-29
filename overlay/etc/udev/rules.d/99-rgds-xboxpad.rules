@@ -6,3 +6,4 @@ SUBSYSTEM=="input", ATTRS{name}=="Microsoft X-Box One pad", MODE="0666", TAG+="u
 SUBSYSTEM=="input", ATTRS{name}=="gpio-keys-control", GROUP="root", MODE="0600", ENV{ID_INPUT_JOYSTICK}=""
 SUBSYSTEM=="input", ATTRS{name}=="adc-joystick", GROUP="root", MODE="0600", ENV{ID_INPUT_JOYSTICK}=""
 SUBSYSTEM=="input", ATTRS{name}=="adc-keys-home", GROUP="root", MODE="0600", ENV{ID_INPUT_JOYSTICK}=""
+SUBSYSTEM=="input", ATTRS{name}=="adc-keys-play", GROUP="root", MODE="0600", ENV{ID_INPUT_JOYSTICK}=""
