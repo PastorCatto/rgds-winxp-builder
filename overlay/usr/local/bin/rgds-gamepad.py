@@ -30,7 +30,7 @@ MODE_FILE = "/run/rgds-gamepad-mode"
 # Hardware sources we exclusively grab so split js0/js1 never cause double inputs
 SRC_NAMES = {"gpio-keys-control", "adc-joystick", "adc-keys-home"}
 
-# Desktop mode keyboard mappings (matches Armbian rgds-pad2key)
+# Desktop mode keyboard mappings (matches Nintendo DS printed labels: A/Right=Enter, B/Bottom=Esc)
 DESK_MAP = {
     e.BTN_DPAD_UP: e.KEY_UP,
     e.BTN_DPAD_DOWN: e.KEY_DOWN,
@@ -38,8 +38,8 @@ DESK_MAP = {
     e.BTN_DPAD_RIGHT: e.KEY_RIGHT,
     e.BTN_SELECT: e.KEY_SPACE,
     e.BTN_START: e.KEY_LEFTMETA,
-    e.BTN_SOUTH: e.KEY_ENTER,
-    e.BTN_EAST: e.KEY_ESC,
+    e.BTN_EAST: e.KEY_ENTER,    # A (Right)  -> Enter / Confirm
+    e.BTN_SOUTH: e.KEY_ESC,     # B (Bottom) -> Esc / Cancel
     e.BTN_WEST: e.KEY_HOME,
 }
 DESK_COMBO = {

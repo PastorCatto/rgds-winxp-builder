@@ -448,6 +448,8 @@ def main():
             phase = "confirm_restore"
             dirty = True
 
+    last_rendered_phase = None
+
     while True:
         now = time.monotonic()
         if phase == "select" and (not iso_path or not backup_path) and now - last_scan >= 2.5:
@@ -455,9 +457,11 @@ def main():
             last_scan = now
             dirty = True
 
-        if dirty:
-            render()
+        if dirty or phase != last_rendered_phase:
+            # Clear dirty BEFORE rendering so worker updates during render() are never lost!
             dirty = False
+            last_rendered_phase = phase
+            render()
 
         for ev in win.poll_events(timeout=0.15):
             if ev[0] == "expose":

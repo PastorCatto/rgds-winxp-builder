@@ -158,7 +158,7 @@ apt-get install -y --no-install-recommends \
     libxcb1 libxcb-composite0 libxcb-damage0 libxcb-shape0 libxcb-xtest0 libxcb-randr0 \
     libxcb-present0 libxcb-render0 libxcb-xfixes0 libwayland-client0 libxkbcommon0 \
     libglib2.0-0 libgdk-pixbuf-2.0-0 libcairo2 libpango-1.0-0 libpangocairo-1.0-0 librsvg2-common \
-    xfce4-terminal mousepad \
+    xfce4-terminal mousepad firefox-esr \
     retroarch retroarch-assets libretro-core-info \
     libretro-desmume libretro-mgba libretro-snes9x libretro-gambatte libretro-genesisplusgx libretro-nestopia
 

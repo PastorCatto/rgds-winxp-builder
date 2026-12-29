@@ -147,7 +147,7 @@ Reboots cleanly into Stage 3 with runtime-extracted `TITLE.WMA` looping over the
 
 | Category | Input / Indicator | Behavior |
 | :--- | :--- | :--- |
-| **Desktop Mode (default)** | `START` / `HOME` / `D-Pad` / `B` / `A` / `X` | Start Menu / `Alt+Tab` / Arrows / Enter / Esc / `Ctrl+F4` |
+| **Desktop Mode (default)** | `START` / `HOME` / `D-Pad` / `A` / `B` / `X` | Start Menu / `Alt+Tab` / Arrows / Enter / Esc / `Ctrl+F4` |
 | **Gamepad Toggle** | `SELECT + HOME` | Switch anytime between **Desktop Mode** and **Xbox One Controller Mode** |
 | **Touchscreens** | Tap / Long-press (650 ms) | Left-click / Right-click (independent 1:1 on both screens) |
 | **Sleep / Wake** | Close lid or short-press `POWER` | Real `deep` S3 suspend-to-RAM; open lid or press `POWER` to wake |
