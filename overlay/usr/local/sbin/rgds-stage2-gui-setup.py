@@ -130,6 +130,7 @@ def main():
     step_started = time.monotonic()
     install_done = False
     install_error = ""
+    restarting_msg = ""
     reboot_at = None
 
     # Wi-Fi dialog state: "wifi_list" | "wifi_pw" | "hidden"
@@ -179,10 +180,63 @@ def main():
                 footer_file = fn
             step_started = time.monotonic()
 
-    def run_stage2_worker():
-        nonlocal install_done, install_error, reboot_at
+    IN_PROGRESS_FLAG = "/var/lib/rgds-setup/stage2.in_progress"
+    ERROR_LOG = "/var/lib/rgds-setup/stage2-last-error.log"
+
+    def rollback_stage2_state(home_dir):
+        """Cleanly roll back any partial/interrupted Stage 2 artifacts (Windows XP 'Setup is being restarted...')."""
+        local_dir = os.path.join(home_dir, "win4wine", ".local")
+        for sub in ("assets", "tmp", "wine-box64", "shells", "shared", "prefix"):
+            shutil.rmtree(os.path.join(local_dir, sub), ignore_errors=True)
+        for fn in ("prefix.log", "prefix-win7.log", "prefix-win2k.log", "prefix-reactos.log"):
+            p = os.path.join(local_dir, fn)
+            if os.path.exists(p):
+                try:
+                    os.unlink(p)
+                except OSError:
+                    pass
+        for p in ("/etc/lightdm/lightdm.conf.d/95-xp-greeter.conf", "/etc/lightdm/lightdm.conf.d/50-rgds-displays.conf"):
+            if os.path.exists(p):
+                try:
+                    os.unlink(p)
+                except OSError:
+                    pass
+        subprocess.run(["sync"], check=False)
+
+    def run_stage2_worker(force_rollback=False):
+        nonlocal install_done, install_error, restarting_msg, reboot_at, step_idx, progress, prog_ceiling, eta_mins
         sudoers_tmp = "/etc/sudoers.d/99-rgds-stage2-tmp"
+        home_dir = f"/home/{SETUP_USER}"
+        dest = os.path.join(home_dir, "win4wine")
         try:
+            # 0. Windows XP-style crash/interrupt detection & clean Stage 2 rollback!
+            has_partial = any(
+                os.path.exists(os.path.join(dest, ".local", sub))
+                for sub in ("assets", "shells", "shared", "wine-box64")
+            )
+            if force_rollback or os.path.exists(IN_PROGRESS_FLAG) or has_partial:
+                with lock:
+                    install_error = ""
+                    install_done = False
+                    step_idx = 2
+                    progress = 0.04
+                    prog_ceiling = 0.08
+                    eta_mins = 28
+                    restarting_msg = (
+                        "Setup is being restarted...\n\n"
+                        "A previous Windows XP Setup attempt was interrupted or did not complete cleanly.\n\n"
+                        "Rolling back incomplete installation files and restarting Stage 2 from the beginning..."
+                    )
+                set_prog(2, 0.04, 28, "Rolling back interrupted setup...", "Setup is being restarted...")
+                rollback_stage2_state(home_dir)
+                time.sleep(2.5)
+                with lock:
+                    restarting_msg = ""
+
+            os.makedirs(os.path.dirname(IN_PROGRESS_FLAG), exist_ok=True)
+            with open(IN_PROGRESS_FLAG, "w") as f:
+                f.write(f"started={int(time.time())}\n")
+
             # 1. Ensure setup user exists with hardware groups
             set_prog(2, 0.10, 28, "Creating desktop user account...", "useradd")
             if subprocess.run(["id", SETUP_USER], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:
@@ -195,9 +249,6 @@ def main():
             with open(sudoers_tmp, "w") as f:
                 f.write(f"{SETUP_USER} ALL=(ALL) NOPASSWD: ALL\n")
             os.chmod(sudoers_tmp, 0o440)
-
-            home_dir = f"/home/{SETUP_USER}"
-            dest = os.path.join(home_dir, "win4wine")
 
             # 2. Sync pre-staged win4wine (includes prebuilt open-source .local/bridge + Wine 11 + w4w!)
             set_prog(2, 0.22, 26, "Copying Box64 + Wine + prebuilt bridge...", "win4wine/.local")
@@ -248,7 +299,7 @@ def main():
                     raise RuntimeError(f"Step failed ({rc}): {' | '.join(tail)[-240:]}")
 
             run_as_user(
-                f"cd ~/win4wine && mkdir -p .local/tmp && "
+                f"cd ~/win4wine && rm -rf .local/assets .local/tmp && mkdir -p .local/tmp && "
                 f"TMPDIR=$HOME/win4wine/.local/tmp .local/bin/w4w extract '{ISO_PATH}' .local/assets"
             )
 
@@ -256,11 +307,12 @@ def main():
             #    Also clear any auto-mapped dosdevices/h: & h:: created by Wine mountmgr (from /boot or stock
             #    eMMC partitions) right after `wineserver -w` finishes (when mountmgr has exited) so `w4w create`
             #    can symlink dosdevices/h: -> $HOME without EEXIST (errno 17), and mountmgr won't reclaim H:!
-            #    Use BOX64_RCFILE=/dev/null during Stage 2 so all 100+ `wine reg add` calls run at full Dynarec speed.
+            #    Keep ~/.box64rc active: start.exe & reg.exe run at full Dynarec speed while Wine background
+            #    daemons (winedevice/services/plugplay/rpcss) stay rock-solid with BOX64_DYNAREC=0!
             set_prog(3, 0.40, 22, "Creating Windows XP Wine prefix & registry...", "w4w create", ceiling=0.62)
             run_as_user(
                 "cd ~/win4wine && "
-                "rm -rf .local/wine-box64 .local/shells/xp && "
+                "rm -rf .local/wine-box64 .local/shells/xp .local/shared && "
                 "scripts/box64-wine.sh .local/wine-install .local/wine-box64 --libs /usr/lib/box64-x86_64-linux-gnu && "
                 "sed -i '2i export MALLOC_ARENA_MAX=2' .local/wine-box64/bin/wine .local/wine-box64/bin/wineserver && "
                 "cp .local/wine-box64/bin/wineserver .local/wine-box64/bin/wineserver.real && "
@@ -280,7 +332,7 @@ def main():
                 "exit $rc\n"
                 "WRAP\n"
                 "chmod 755 .local/wine-box64/bin/wineserver && "
-                "env -u DISPLAY BOX64_RCFILE=/dev/null RGDS_CREATE_CLEAN_H=1 .local/bin/w4w create .local/assets .local/shells/xp "
+                "env -u DISPLAY RGDS_CREATE_CLEAN_H=1 .local/bin/w4w create .local/assets .local/shells/xp "
                 "--home \"$HOME\" --wine .local/wine-box64/bin/wine && "
                 "rm -f .local/shells/xp/dosdevices/h:: .local/shells/xp/dosdevices/H:: && "
                 "ln -sfn \"$HOME\" .local/shells/xp/dosdevices/h: && "
@@ -290,7 +342,7 @@ def main():
 
             # 5. Finish win4wine setup.sh (themes, XP shell, greeter, session)
             #    Fast path: verify prebuilt .local/bridge + stamp win4wine-sources so setup.sh skips compilers.
-            #    Fallback:  if prebuilt bridge fails verification or setup.sh errors, adjust ETA to ~12 min,
+            #    Fallback:  if prebuilt bridge fails verification or setup.sh errors, adjust ETA,
             #               notify the user on-screen + in Stage 3 OOBE, and rebuild bridge from source on-device!
             fallback_flag = "/var/lib/rgds-setup/stage2-fallback.txt"
             if os.path.exists(fallback_flag):
@@ -313,7 +365,7 @@ def main():
             if bridge_ok:
                 try:
                     run_as_user(
-                        f"cd ~/win4wine && BOX64_RCFILE=/dev/null scripts/setup.sh --shell xp --media '{ISO_PATH}' "
+                        f"cd ~/win4wine && scripts/setup.sh --shell xp --media '{ISO_PATH}' "
                         "--wine-install .local/wine-box64 --greeter --dpi 96 --jobs 2 --box64-libs /usr/lib/box64-x86_64-linux-gnu",
                         parse_setup_milestones=True,
                     )
@@ -333,7 +385,7 @@ def main():
                     ff.write("Setup automatically rebuilt the Win4Wine bridge from source on-device during Stage 2.\n")
                 run_as_user(
                     f"cd ~/win4wine && rm -f .local/bridge/win4wine-sources && "
-                    f"BOX64_RCFILE=/dev/null scripts/setup.sh --shell xp --media '{ISO_PATH}' "
+                    f"scripts/setup.sh --shell xp --media '{ISO_PATH}' "
                     "--wine-install .local/wine-box64 --greeter --dpi 96 --jobs 2 --box64-libs /usr/lib/box64-x86_64-linux-gnu",
                     parse_setup_milestones=True,
                 )
@@ -365,6 +417,8 @@ def main():
 
             with open(STATE_FILE, "w") as f:
                 f.write("stage3\n")
+            if os.path.exists(IN_PROGRESS_FLAG):
+                os.unlink(IN_PROGRESS_FLAG)
             subprocess.run(["sync"], check=False)
             subprocess.run(["sync"], check=False)
 
@@ -377,7 +431,13 @@ def main():
                 install_done = True
                 reboot_at = time.monotonic() + 5.0
         except Exception as ex:
+            try:
+                with open(ERROR_LOG, "w") as ef:
+                    ef.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {ex}\n")
+            except OSError:
+                pass
             with lock:
+                restarting_msg = ""
                 install_error = str(ex)
         finally:
             if os.path.exists(sudoers_tmp):
@@ -395,6 +455,7 @@ def main():
             s_elapsed = int(time.monotonic() - step_started)
             done = install_done
             err = install_error
+            rst = restarting_msg
             # Smoothly creep progress toward the current step's ceiling during long steps
             if not done and not err and progress < prog_ceiling:
                 span = prog_ceiling - progress
@@ -460,14 +521,22 @@ def main():
                 db.rectangle((bx, pb[1] + 3, ex, pb[3] - 3), fill=(56, 206, 56))
                 db.line([(bx, pb[1] + 4), (ex, pb[1] + 4)], fill=(140, 242, 140))
 
-        # Right area: Error, Reboot Countdown, Wi-Fi Dialog, or Clean Status Card
-        if err:
+        # Right area: Restarting Rollback, Error, Reboot Countdown, Wi-Fi Dialog, or Clean Status Card
+        if rst:
+            dlg = (192, 92, 624, 354)
+            db.rectangle((dlg[0] + 4, dlg[1] + 4, dlg[2] + 4, dlg[3] + 4), fill=(36, 56, 128))
+            db.rounded_rectangle(dlg, radius=6, fill=(236, 233, 216), outline=(0, 84, 227), width=2)
+            db.rounded_rectangle((dlg[0], dlg[1], dlg[2], dlg[1] + 26), radius=5, fill=(0, 88, 230))
+            db.text((dlg[0] + 10, dlg[1] + 6), "Windows XP Professional Setup", font=f_tah_b12, fill=(255, 255, 255))
+            ui.draw_wrapped(db, (dlg[0] + 18, dlg[1] + 46), rst, f_tah, 396, fill=(0, 0, 0), line_h=18)
+        elif err:
             dlg = (192, 74, 624, 396)
             db.rounded_rectangle(dlg, radius=6, fill=(236, 233, 216), outline=(180, 30, 30), width=2)
             db.rounded_rectangle((dlg[0], dlg[1], dlg[2], dlg[1] + 26), radius=5, fill=(180, 30, 30))
             db.text((dlg[0] + 10, dlg[1] + 6), "Setup Error", font=f_tah_b12, fill=(255, 255, 255))
             ui.draw_wrapped(db, (dlg[0] + 16, dlg[1] + 42), err, f_tah11, 396, fill=(0, 0, 0), line_h=16)
-            ui.draw_xp_button(db, (dlg[2] - 110, dlg[3] - 38, dlg[2] - 14, dlg[3] - 12), "Reboot", f_tah11, primary=True)
+            ui.draw_xp_button(db, (dlg[0] + 16, dlg[3] - 38, dlg[0] + 150, dlg[3] - 12), "Retry Setup", f_tah11, primary=True)
+            ui.draw_xp_button(db, (dlg[2] - 110, dlg[3] - 38, dlg[2] - 14, dlg[3] - 12), "Reboot", f_tah11)
         elif done:
             dlg = (192, 106, 624, 360)
             db.rounded_rectangle(dlg, radius=6, fill=(236, 233, 216), outline=(0, 84, 227), width=2)
@@ -571,7 +640,14 @@ def main():
                     dmode = dlg_mode
                     nets = list(networks)
                     snet = sel_net
-                if err or done:
+                if err:
+                    if ui.in_rect(x, by, (200, 350, 350, 392)):  # Retry Setup (rollback & restart Stage 2)
+                        threading.Thread(target=run_stage2_worker, kwargs={"force_rollback": True}, daemon=True).start()
+                    elif ui.in_rect(x, by, (506, 350, 620, 392)):  # Reboot
+                        subprocess.run(["sync"], check=False)
+                        subprocess.run(["systemctl", "reboot"], check=False)
+                        time.sleep(10)
+                elif done:
                     if ui.in_rect(x, by, (490, 320, 620, 396)):
                         subprocess.run(["sync"], check=False)
                         subprocess.run(["systemctl", "reboot"], check=False)
