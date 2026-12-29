@@ -134,18 +134,19 @@ rm -f /opt/rgds-xp/box64-generic-arm.deb
 
 # Install runtime stack (X11, LightDM, PipeWire-ALSA, NetworkManager, Plymouth, Setup Python UI, RetroArch, xfce4-terminal)
 apt-get install -y --no-install-recommends \
-    ca-certificates curl xz-utils zstd jq locales parted dosfstools rsync \
+    ca-certificates curl git xz-utils zstd jq locales parted dosfstools rsync \
     7zip p7zip-full cabextract xvfb xauth xinit \
-    xserver-xorg x11-xserver-utils x11-xkb-utils xinput x11-utils \
+    xserver-xorg x11-xserver-utils x11-xkb-utils xinput x11-utils xterm \
     lightdm lightdm-gtk-greeter liblightdm-gobject-1-0 \
     polkitd pkexec libpam-systemd udisks2 avahi-daemon libnss-myhostname \
     network-manager \
     pipewire pipewire-pulse pipewire-alsa wireplumber alsa-utils \
-    gvfs gvfs-backends gvfs-fuse smbclient gnome-keyring libpam-gnome-keyring \
+    gvfs gvfs-backends gvfs-fuse smbclient samba gnome-keyring libpam-gnome-keyring \
+    cups cups-client printer-driver-cups-pdf system-config-printer \
     plymouth plymouth-themes console-setup-linux \
     python3 python3-pil python3-evdev ffmpeg \
     libx11-6 libxext6 libxrender1 libxrandr2 libxi6 libxcursor1 libxinerama1 libxcomposite1 libxfixes3 \
-    libfreetype6 libfontconfig1 libgnutls30t64 libgl1 libegl1 libasound2t64 libpulse0 libdbus-1-3 libudev1 libunwind8 \
+    libfreetype6 libfontconfig1 libgnutls30t64 libgl1 libegl1 libasound2t64 libpulse0 libdbus-1-3 libudev1 libcups2t64 libunwind8 \
     libgstreamer1.0-0 libgstreamer-plugins-base1.0-0 \
     gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-ugly gstreamer1.0-libav \
     libxcb1 libxcb-composite0 libxcb-damage0 libxcb-shape0 libxcb-xtest0 libxcb-randr0 \
