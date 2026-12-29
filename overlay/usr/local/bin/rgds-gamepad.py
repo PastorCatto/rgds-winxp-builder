@@ -292,7 +292,8 @@ def main():
 
                 elif ev.type == e.EV_ABS and xbox_active:
                     if ev.code in (e.ABS_X, e.ABS_Y, e.ABS_RX, e.ABS_RY):
-                        ui_xbox.write(e.EV_ABS, ev.code, norm_axis(ev.value))
+                        # RG DS ADC sticks report inverted Y axes relative to standard Xbox One pad
+                        ui_xbox.write(e.EV_ABS, ev.code, norm_axis(ev.value, invert=(ev.code in (e.ABS_Y, e.ABS_RY))))
                         xbox_dirty = True
 
             if xbox_dirty:
