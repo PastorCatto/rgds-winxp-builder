@@ -124,7 +124,7 @@ def main():
     step_idx = 2          # 0..4 (2 = Preparing, 3 = Installing Windows, 4 = Finalizing)
     progress = 0.06
     prog_ceiling = 0.10
-    eta_mins = 8
+    eta_mins = 28
     status_line = "Preparing Win4Wine + Box64 environment..."
     footer_file = "Initializing..."
     step_started = time.monotonic()
@@ -184,7 +184,7 @@ def main():
         sudoers_tmp = "/etc/sudoers.d/99-rgds-stage2-tmp"
         try:
             # 1. Ensure setup user exists with hardware groups
-            set_prog(2, 0.10, 7, "Creating desktop user account...", "useradd")
+            set_prog(2, 0.10, 28, "Creating desktop user account...", "useradd")
             if subprocess.run(["id", SETUP_USER], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:
                 subprocess.run(
                     ["useradd", "-m", "-s", "/bin/bash",
@@ -200,7 +200,7 @@ def main():
             dest = os.path.join(home_dir, "win4wine")
 
             # 2. Sync pre-staged win4wine (includes prebuilt open-source .local/bridge + Wine 11 + w4w!)
-            set_prog(2, 0.22, 6, "Copying Box64 + Wine + prebuilt bridge...", "win4wine/.local")
+            set_prog(2, 0.22, 26, "Copying Box64 + Wine + prebuilt bridge...", "win4wine/.local")
             os.makedirs(dest, exist_ok=True)
             subprocess.run(["rsync", "-a", "/opt/rgds-xp/win4wine/", dest + "/"], check=True)
             # Copy skeleton configs (.box64rc, retroarch, xfce4-terminal)
@@ -209,7 +209,7 @@ def main():
             subprocess.run(["chown", "-R", f"{SETUP_USER}:{SETUP_USER}", home_dir], check=True)
 
             # 3. Extract XP assets from user ISO into win4wine/.local/assets
-            set_prog(3, 0.28, 6, "Extracting Windows XP SP3 system files...", "w4w extract", ceiling=0.38)
+            set_prog(3, 0.28, 25, "Extracting Windows XP SP3 system files...", "w4w extract", ceiling=0.38)
             env_user = os.environ.copy()
             env_user["HOME"] = home_dir
             env_user["USER"] = SETUP_USER
@@ -232,17 +232,17 @@ def main():
                     if parse_setup_milestones:
                         low = line.lower()
                         if "installing what building needs" in low:
-                            set_prog(3, 0.64, 11, "Fallback: installing build tools (Wi-Fi)...", "apt-get build deps", ceiling=0.70)
+                            set_prog(3, 0.64, 24, "Fallback: installing build tools (Wi-Fi)...", "apt-get build deps", ceiling=0.70)
                         elif "building .local/bridge" in low:
-                            set_prog(3, 0.70, 6, "Fallback: compiling Win4Wine bridge on-device...", "bridge-wm/build.sh", ceiling=0.78)
+                            set_prog(3, 0.70, 20, "Fallback: compiling Win4Wine bridge on-device...", "bridge-wm/build.sh", ceiling=0.78)
                         elif "theme:" in low:
-                            set_prog(3, 0.79, 3, "Applying Windows XP Luna theme & Start menu...", "Luna theme", ceiling=0.82)
+                            set_prog(3, 0.79, 14, "Applying Windows XP Luna theme & Start menu...", "Luna theme", ceiling=0.82)
                         elif "adding the xp explorer additions" in low:
-                            set_prog(3, 0.82, 2, "Installing XP tray, sounds & IE6/WMP...", "xp-additions.sh", ceiling=0.86)
+                            set_prog(3, 0.82, 12, "Installing XP tray, sounds & IE6/WMP...", "xp-additions.sh", ceiling=0.86)
                         elif "preparing the shell" in low:
-                            set_prog(3, 0.86, 1, "Staging Windows XP shell...", "w4w stage", ceiling=0.89)
+                            set_prog(3, 0.86, 4, "Staging Windows XP shell...", "w4w stage", ceiling=0.89)
                         elif "greeter" in low and ("install" in low or "lightdm" in low):
-                            set_prog(3, 0.89, 1, "Installing Windows XP Welcome greeter...", "xp-greeter", ceiling=0.91)
+                            set_prog(3, 0.89, 2, "Installing Windows XP Welcome greeter...", "xp-greeter", ceiling=0.91)
                 rc = proc.wait()
                 if rc != 0:
                     raise RuntimeError(f"Step failed ({rc}): {' | '.join(tail)[-240:]}")
@@ -257,7 +257,7 @@ def main():
             #    eMMC partitions) right after `wineserver -w` finishes (when mountmgr has exited) so `w4w create`
             #    can symlink dosdevices/h: -> $HOME without EEXIST (errno 17), and mountmgr won't reclaim H:!
             #    Use BOX64_RCFILE=/dev/null during Stage 2 so all 100+ `wine reg add` calls run at full Dynarec speed.
-            set_prog(3, 0.40, 5, "Creating Windows XP Wine prefix & registry...", "w4w create", ceiling=0.62)
+            set_prog(3, 0.40, 22, "Creating Windows XP Wine prefix & registry...", "w4w create", ceiling=0.62)
             run_as_user(
                 "cd ~/win4wine && "
                 "rm -rf .local/wine-box64 .local/shells/xp && "
@@ -296,7 +296,7 @@ def main():
             if os.path.exists(fallback_flag):
                 os.unlink(fallback_flag)
 
-            set_prog(3, 0.64, 3, "Installing XP Luna shell & Welcome greeter...", "scripts/setup.sh", ceiling=0.88)
+            set_prog(3, 0.64, 16, "Installing XP Luna shell & Welcome greeter...", "scripts/setup.sh", ceiling=0.88)
             bridge_ok = subprocess.run(
                 [
                     "su", "-", SETUP_USER, "-c",
@@ -324,8 +324,8 @@ def main():
 
             if used_fallback:
                 set_prog(
-                    3, 0.63, 12,
-                    "Prebuilt bridge fallback: compiling on-device (~10-12 min)...",
+                    3, 0.63, 26,
+                    "Prebuilt bridge fallback: compiling on-device...",
                     "bridge-wm/build.sh",
                     ceiling=0.78,
                 )
