@@ -353,22 +353,38 @@ def main():
             )
 
             # 5. Finish win4wine setup.sh (themes, XP shell, greeter, session)
-            #    Fast path: verify prebuilt .local/bridge + stamp win4wine-sources so setup.sh skips compilers.
-            #    Fallback:  if prebuilt bridge fails verification or setup.sh errors, adjust ETA,
-            #               notify the user on-screen + in Stage 3 OOBE, and rebuild bridge from source on-device!
+            #    Patch setup.sh so it honors prebuilt .local/bin/w4w and prebuilt .local/bridge without
+            #    requiring .git/ or installing golang-go / 1.7 GB of compilers (100% offline fast path!).
+            #    Fallback: if prebuilt bridge fails ldd verification or setup.sh errors, run apt-get update,
+            #    adjust ETA, notify the user on-screen + in Stage 3 OOBE, and rebuild bridge from source!
             fallback_flag = "/var/lib/rgds-setup/stage2-fallback.txt"
             if os.path.exists(fallback_flag):
                 os.unlink(fallback_flag)
+
+            setup_sh = os.path.join(dest, "scripts", "setup.sh")
+            if os.path.exists(setup_sh):
+                txt = open(setup_sh, "r").read()
+                txt = txt.replace(
+                    "if ! w4w_release; then",
+                    "if [[ -x $w4w ]]; then\n    printf 'w4w: using prebuilt %s\\n' \"$w4w\"\nelif ! w4w_release; then",
+                )
+                txt = txt.replace(
+                    'bridge_state=$("$root/bridge-wm/build.sh" --state) || bridge_state=',
+                    'bridge_state=${RGDS_BRIDGE_STATE:-$("$root/bridge-wm/build.sh" --state 2>/dev/null || true)}',
+                )
+                with open(setup_sh, "w") as sf:
+                    sf.write(txt)
+                os.chmod(setup_sh, 0o755)
 
             set_prog(3, 0.64, 16, "Installing XP Luna shell & Welcome greeter...", "scripts/setup.sh", ceiling=0.88)
             bridge_ok = subprocess.run(
                 [
                     "su", "-", SETUP_USER, "-c",
-                    "cd ~/win4wine && [ -x .local/bridge/xp-greeter ] && [ -x bridge-wm/build.sh ] && "
+                    "cd ~/win4wine && [ -x .local/bridge/xp-greeter ] && "
                     "for f in .local/bridge/*; do "
                     "  head -c 4 \"$f\" 2>/dev/null | grep -q $'\\x7fELF' || continue; "
                     "  ldd -r \"$f\" 2>&1 | grep -qE 'not found|undefined symbol' && exit 1; "
-                    "done && bridge-wm/build.sh --state > .local/bridge/win4wine-sources",
+                    "done && echo rgds-prebuilt > .local/bridge/win4wine-sources",
                 ],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             ).returncode == 0
@@ -377,7 +393,7 @@ def main():
             if bridge_ok:
                 try:
                     run_as_user(
-                        f"cd ~/win4wine && scripts/setup.sh --shell xp --media '{ISO_PATH}' "
+                        f"cd ~/win4wine && RGDS_BRIDGE_STATE=rgds-prebuilt scripts/setup.sh --shell xp --media '{ISO_PATH}' "
                         "--wine-install .local/wine-box64 --greeter --dpi 96 --jobs 2 --box64-libs /usr/lib/box64-x86_64-linux-gnu",
                         parse_setup_milestones=True,
                     )
@@ -397,6 +413,7 @@ def main():
                     ff.write("Setup automatically rebuilt the Win4Wine bridge from source on-device during Stage 2.\n")
                 run_as_user(
                     f"cd ~/win4wine && rm -f .local/bridge/win4wine-sources && "
+                    f"sudo apt-get update && "
                     f"scripts/setup.sh --shell xp --media '{ISO_PATH}' "
                     "--wine-install .local/wine-box64 --greeter --dpi 96 --jobs 2 --box64-libs /usr/lib/box64-x86_64-linux-gnu",
                     parse_setup_milestones=True,
