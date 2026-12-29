@@ -101,3 +101,324 @@ index d36719e..ddacef1 100644
      xwin_cursors(d, &cursor_arrow, &cursor_hand);
      XDefineCursor(d, window, cursor_arrow);
      XDefineCursor(d, DefaultRootWindow(d), cursor_arrow);
+diff --git a/greeter/xp-lock.c b/greeter/xp-lock.c
+index 1c04bd3..9897cab 100644
+--- a/greeter/xp-lock.c
++++ b/greeter/xp-lock.c
+@@ -130,22 +130,207 @@ static void sync_screen(void)
+     }
+ }
+ 
+-static gboolean item_at(int width, int height, int x, int y)
++/* ---- RG DS dual-screen (640x960) built-in bottom-screen touch keyboard ------------------ */
++
++typedef struct {
++    const char *lbl;
++    const char *slbl;
++    double units;
++    gboolean is_mod;
++    int x, y, w, h;
++} KbKey;
++
++static KbKey rgds_keys[64];
++static int rgds_key_count = 0;
++static gboolean rgds_kb_init = FALSE;
++static gboolean kb_shift = FALSE;
++static gboolean kb_caps = FALSE;
++static int kb_pressed = -1;
++
++static gboolean is_rgds_dual(int w, int h)
++{
++    return w == 640 && h == 960;
++}
++
++static void init_rgds_keyboard(void)
++{
++    if (rgds_kb_init)
++        return;
++    rgds_kb_init = TRUE;
++    typedef struct { const char *l, *s; double u; gboolean m; } Spec;
++    static const Spec r0[] = {
++        {"`","~",1.0,FALSE},{"1","!",1.0,FALSE},{"2","@",1.0,FALSE},{"3","#",1.0,FALSE},
++        {"4","$",1.0,FALSE},{"5","%",1.0,FALSE},{"6","^",1.0,FALSE},{"7","&",1.0,FALSE},
++        {"8","*",1.0,FALSE},{"9","(",1.0,FALSE},{"0",")",1.0,FALSE},{"-","_",1.0,FALSE},
++        {"=","+",1.0,FALSE},{"Bksp","Bksp",1.8,TRUE},{NULL,NULL,0,FALSE}
++    };
++    static const Spec r1[] = {
++        {"Tab","Tab",1.3,TRUE},{"q","Q",1.0,FALSE},{"w","W",1.0,FALSE},{"e","E",1.0,FALSE},
++        {"r","R",1.0,FALSE},{"t","T",1.0,FALSE},{"y","Y",1.0,FALSE},{"u","U",1.0,FALSE},
++        {"i","I",1.0,FALSE},{"o","O",1.0,FALSE},{"p","P",1.0,FALSE},{"[","{",1.0,FALSE},
++        {"]","}",1.0,FALSE},{"\\","|",1.5,FALSE},{NULL,NULL,0,FALSE}
++    };
++    static const Spec r2[] = {
++        {"Caps","CAPS",1.6,TRUE},{"a","A",1.0,FALSE},{"s","S",1.0,FALSE},{"d","D",1.0,FALSE},
++        {"f","F",1.0,FALSE},{"g","G",1.0,FALSE},{"h","H",1.0,FALSE},{"j","J",1.0,FALSE},
++        {"k","K",1.0,FALSE},{"l","L",1.0,FALSE},{";",":",1.0,FALSE},{"'","\"",1.0,FALSE},
++        {"Enter","Enter",2.2,TRUE},{NULL,NULL,0,FALSE}
++    };
++    static const Spec r3[] = {
++        {"Shift","SHIFT",2.0,TRUE},{"z","Z",1.0,FALSE},{"x","X",1.0,FALSE},{"c","C",1.0,FALSE},
++        {"v","V",1.0,FALSE},{"b","B",1.0,FALSE},{"n","N",1.0,FALSE},{"m","M",1.0,FALSE},
++        {",","<",1.0,FALSE},{".",">",1.0,FALSE},{"/","?",1.0,FALSE},{"Clear","Clear",2.2,TRUE},
++        {NULL,NULL,0,FALSE}
++    };
++    static const Spec r4[] = {
++        {"Esc","Esc",1.6,TRUE},{"Space","Space",6.6,FALSE},{"Unlock","Unlock",2.4,TRUE},
++        {NULL,NULL,0,FALSE}
++    };
++    static const Spec *rows[] = {r0, r1, r2, r3, r4};
++    const int title_h = 26, kb_top = 480 + title_h + 8, gap = 6, mx = 6;
++    const int row_h = (960 - kb_top - 8 - gap * 4) / 5;
++    const double usable_w = 640.0 - 2.0 * mx;
++
++    rgds_key_count = 0;
++    for (int ri = 0; ri < 5; ri++) {
++        int cnt = 0;
++        double total_u = 0.0;
++        for (const Spec *p = rows[ri]; p->l; p++) {
++            total_u += p->u;
++            cnt++;
++        }
++        double x_cur = mx;
++        int y_top = kb_top + ri * (row_h + gap);
++        for (int i = 0; i < cnt && rgds_key_count < 64; i++) {
++            const Spec *p = &rows[ri][i];
++            double w_px = (usable_w - gap * (cnt - 1)) * (p->u / total_u);
++            int x1 = (int)(x_cur + 0.5), x2 = (int)(x_cur + w_px + 0.5);
++            rgds_keys[rgds_key_count++] = (KbKey){
++                p->l, p->s, p->u, p->m, x1, y_top, (x2 - x1) > 20 ? (x2 - x1) : 20, row_h
++            };
++            x_cur += w_px + gap;
++        }
++    }
++}
++
++static int rgds_kb_hit(int x, int y)
++{
++    init_rgds_keyboard();
++    for (int i = 0; i < rgds_key_count; i++) {
++        KbKey *k = &rgds_keys[i];
++        if (x >= k->x && x < k->x + k->w && y >= k->y && y < k->y + k->h)
++            return i;
++    }
++    return -1;
++}
++
++static void draw_rgds_keyboard(cairo_t *cr)
++{
++    init_rgds_keyboard();
++    /* Classic XP Luna beige background on bottom screen (0, 480, 640, 480) */
++    cairo_set_source_rgb(cr, 0xEC / 255.0, 0xE9 / 255.0, 0xD8 / 255.0);
++    cairo_rectangle(cr, 0, 480, 640, 480);
++    cairo_fill(cr);
++
++    /* XP blue titlebar */
++    cairo_set_source_rgb(cr, 0x0A / 255.0, 0x24 / 255.0, 0x6A / 255.0);
++    cairo_rectangle(cr, 0, 480, 640, 26);
++    cairo_fill(cr);
++    cairo_select_font_face(cr, "Sans", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
++    cairo_set_font_size(cr, 13.0);
++    cairo_set_source_rgb(cr, 1.0, 1.0, 1.0);
++    cairo_move_to(cr, 10, 498);
++    cairo_show_text(cr, "RG DS Touch Keyboard");
++
++    /* Beveled XP keys */
++    for (int i = 0; i < rgds_key_count; i++) {
++        KbKey *k = &rgds_keys[i];
++        gboolean active = (i == kb_pressed) ||
++                          (!strcmp(k->lbl, "Shift") && kb_shift) ||
++                          (!strcmp(k->lbl, "Caps") && kb_caps);
++        gboolean is_unlock = !strcmp(k->lbl, "Unlock") || !strcmp(k->lbl, "Enter");
++        if (active)
++            cairo_set_source_rgb(cr, 0x31 / 255.0, 0x6A / 255.0, 0xC5 / 255.0);
++        else if (is_unlock)
++            cairo_set_source_rgb(cr, 0xD4 / 255.0, 0xE4 / 255.0, 0xF7 / 255.0);
++        else if (k->is_mod)
++            cairo_set_source_rgb(cr, 0xDF / 255.0, 0xDC / 255.0, 0xD0 / 255.0);
++        else
++            cairo_set_source_rgb(cr, 0xF5 / 255.0, 0xF4 / 255.0, 0xEE / 255.0);
++        cairo_rectangle(cr, k->x, k->y, k->w, k->h);
++        cairo_fill(cr);
++
++        cairo_set_line_width(cr, 1.5);
++        /* Top-left bevel */
++        if (active)
++            cairo_set_source_rgb(cr, 0x40 / 255.0, 0x40 / 255.0, 0x40 / 255.0);
++        else
++            cairo_set_source_rgb(cr, 1.0, 1.0, 1.0);
++        cairo_move_to(cr, k->x + 0.5, k->y + k->h - 0.5);
++        cairo_line_to(cr, k->x + 0.5, k->y + 0.5);
++        cairo_line_to(cr, k->x + k->w - 0.5, k->y + 0.5);
++        cairo_stroke(cr);
++
++        /* Bottom-right bevel */
++        if (active)
++            cairo_set_source_rgb(cr, 1.0, 1.0, 1.0);
++        else
++            cairo_set_source_rgb(cr, 0x40 / 255.0, 0x40 / 255.0, 0x40 / 255.0);
++        cairo_move_to(cr, k->x + k->w - 0.5, k->y + 0.5);
++        cairo_line_to(cr, k->x + k->w - 0.5, k->y + k->h - 0.5);
++        cairo_line_to(cr, k->x + 0.5, k->y + k->h - 0.5);
++        cairo_stroke(cr);
++
++        gboolean is_alpha = (k->lbl[0] >= 'a' && k->lbl[0] <= 'z' && k->lbl[1] == '\0');
++        gboolean use_shift = kb_shift ^ (kb_caps && is_alpha);
++        const char *txt = use_shift ? k->slbl : k->lbl;
++        cairo_set_font_size(cr, strlen(txt) > 1 ? 13.0 : 16.0);
++        cairo_text_extents_t ext;
++        cairo_text_extents(cr, txt, &ext);
++        if (active)
++            cairo_set_source_rgb(cr, 1.0, 1.0, 1.0);
++        else
++            cairo_set_source_rgb(cr, 0x11 / 255.0, 0x11 / 255.0, 0x11 / 255.0);
++        cairo_move_to(cr, k->x + (k->w - ext.width) / 2.0 - ext.x_bearing,
++                          k->y + (k->h - ext.height) / 2.0 - ext.y_bearing);
++        cairo_show_text(cr, txt);
++    }
++}
++
++static gboolean item_at(int w, int h, int x, int y)
+ {
+     sync_screen();
+-    return welcome_item_at(welcome, width, height, x, y) == 0;
++    if (is_rgds_dual(w, h)) {
++        if (y >= 480)
++            return FALSE;
++        h = 480;
++    }
++    return welcome_item_at(welcome, w, h, x, y) == 0;
+ }
+ 
+-static void password_rects(int width, int height, Rect *edit, Rect *go)
++static void password_rects(int w, int h, Rect *edit, Rect *go)
+ {
+     sync_screen();
+-    welcome_password_rects(welcome, width, height, edit, go);
++    if (is_rgds_dual(w, h))
++        h = 480;
++    welcome_password_rects(welcome, w, h, edit, go);
+ }
+ 
+-static cairo_surface_t *render(int width, int height)
++static cairo_surface_t *render(int w, int h)
+ {
+     sync_screen();
+-    return welcome_render(welcome, width, height, 1.0);
++    if (is_rgds_dual(w, h)) {
++        cairo_surface_t *full = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 640, 960);
++        cairo_t *cr = cairo_create(full);
++        cairo_surface_t *top = welcome_render(welcome, 640, 480, 1.0);
++        cairo_set_source_surface(cr, top, 0, 0);
++        cairo_paint(cr);
++        cairo_surface_destroy(top);
++        draw_rgds_keyboard(cr);
++        cairo_destroy(cr);
++        return full;
++    }
++    return welcome_render(welcome, w, h, 1.0);
+ }
+ 
+ /* ---- setting up -------------------------------------------------------------------------- */
+@@ -410,6 +595,8 @@ static void reset(void)
+ {
+     screen.selected = screen.hover = screen.error = FALSE;
+     screen.prompt = FALSE;
++    kb_shift = FALSE;
++    kb_pressed = -1;
+     g_string_truncate(screen.password, 0);
+     refresh();
+ }
+@@ -675,6 +862,8 @@ static void keyboard(XKeyEvent *event)
+ /* What is under the pointer: 1 the user, 2 the go button, 0 nothing. */
+ static int target(int x, int y)
+ {
++    if (is_rgds_dual(width, height) && y >= 480)
++        return 0;
+     if (screen.selected && screen.prompt) {
+         Rect edit, go;
+         password_rects(width, height, &edit, &go);
+@@ -686,6 +875,63 @@ static int target(int x, int y)
+ 
+ static int pressed = -1;
+ 
++static void rgds_kb_activate(int idx)
++{
++    if (idx < 0 || idx >= rgds_key_count)
++        return;
++    KbKey *k = &rgds_keys[idx];
++    if (!strcmp(k->lbl, "Shift")) {
++        kb_shift = !kb_shift;
++        refresh();
++        return;
++    }
++    if (!strcmp(k->lbl, "Caps")) {
++        kb_caps = !kb_caps;
++        refresh();
++        return;
++    }
++    if (!strcmp(k->lbl, "Esc")) {
++        kb_shift = FALSE;
++        if (screen.selected)
++            select_user(FALSE);
++        return;
++    }
++    if (!strcmp(k->lbl, "Clear")) {
++        kb_shift = FALSE;
++        if (screen.selected) {
++            g_string_truncate(screen.password, 0);
++            screen.error = FALSE;
++            refresh();
++        }
++        return;
++    }
++    if (!strcmp(k->lbl, "Tab"))
++        return;
++    if (!strcmp(k->lbl, "Enter") || !strcmp(k->lbl, "Unlock")) {
++        kb_shift = FALSE;
++        if (!screen.selected)
++            select_user(TRUE);
++        else
++            submit();
++        return;
++    }
++    if (!screen.selected)
++        select_user(TRUE);
++    if (!strcmp(k->lbl, "Bksp")) {
++        key("BackSpace", 0);
++    } else if (!strcmp(k->lbl, "Space")) {
++        kb_shift = FALSE;
++        key("space", ' ');
++    } else {
++        gboolean is_alpha = (k->lbl[0] >= 'a' && k->lbl[0] <= 'z' && k->lbl[1] == '\0');
++        gboolean use_shift = kb_shift ^ (kb_caps && is_alpha);
++        const char *txt = use_shift ? k->slbl : k->lbl;
++        kb_shift = FALSE;
++        if (txt[0])
++            key("", (gunichar)(unsigned char)txt[0]);
++    }
++}
++
+ static void event(XEvent *e)
+ {
+     if (e->type == KeyPress && state == FRONT) {
+@@ -693,6 +939,20 @@ static void event(XEvent *e)
+     } else if ((e->type == ButtonPress || e->type == ButtonRelease) && state == FRONT) {
+         if (e->xbutton.button != 1 || checking)
+             return;
++        if (is_rgds_dual(width, height) && (e->xbutton.y_root >= 480 || kb_pressed >= 0)) {
++            if (e->type == ButtonPress) {
++                kb_pressed = rgds_kb_hit(e->xbutton.x_root, e->xbutton.y_root);
++                refresh();
++            } else {
++                int hit = rgds_kb_hit(e->xbutton.x_root, e->xbutton.y_root);
++                int was = kb_pressed;
++                kb_pressed = -1;
++                if (hit >= 0 && hit == was)
++                    rgds_kb_activate(hit);
++                refresh();
++            }
++            return;
++        }
+         if (e->type == ButtonPress) {
+             pressed = target(e->xbutton.x_root, e->xbutton.y_root);
+         } else {
