@@ -1,8 +1,8 @@
 # Build outputs, downloaded images, and user-supplied ISOs (NEVER commit Microsoft files!)
-images/
-work/
-dist/
-third_party/
+/images/
+/work/
+/dist/
+/third_party/
 *.img
 *.img.xz
 *.img.zst
