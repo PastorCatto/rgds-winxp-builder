@@ -277,9 +277,11 @@ def main():
                     line = raw_line.strip()
                     if not line:
                         continue
-                    tail.append(line)
-                    if len(tail) > 20:
-                        tail.pop(0)
+                    # Skip noisy Wine wineserver shutdown registry dumps so real errors stay visible
+                    if "Key flags=" not in line:
+                        tail.append(line)
+                        if len(tail) > 20:
+                            tail.pop(0)
                     if parse_setup_milestones:
                         low = line.lower()
                         if "installing what building needs" in low:
@@ -307,8 +309,7 @@ def main():
             #    Also clear any auto-mapped dosdevices/h: & h:: created by Wine mountmgr (from /boot or stock
             #    eMMC partitions) right after `wineserver -w` finishes (when mountmgr has exited) so `w4w create`
             #    can symlink dosdevices/h: -> $HOME without EEXIST (errno 17), and mountmgr won't reclaim H:!
-            #    Keep ~/.box64rc active: start.exe & reg.exe run at full Dynarec speed while Wine background
-            #    daemons (winedevice/services/plugplay/rpcss) stay rock-solid with BOX64_DYNAREC=0!
+            #    Keep ~/.box64rc active & retry up to 3x on intermittent Box64/wineboot ARM64 init races.
             set_prog(3, 0.40, 22, "Creating Windows XP Wine prefix & registry...", "w4w create", ceiling=0.62)
             run_as_user(
                 "cd ~/win4wine && "
@@ -332,8 +333,19 @@ def main():
                 "exit $rc\n"
                 "WRAP\n"
                 "chmod 755 .local/wine-box64/bin/wineserver && "
-                "env -u DISPLAY RGDS_CREATE_CLEAN_H=1 .local/bin/w4w create .local/assets .local/shells/xp "
-                "--home \"$HOME\" --wine .local/wine-box64/bin/wine && "
+                "ok=0; "
+                "for attempt in 1 2 3; do "
+                "  rm -rf \"$HOME/win4wine/.local/shells/xp\" && "
+                "  if env -u DISPLAY -u XAUTHORITY RGDS_CREATE_CLEAN_H=1 "
+                "     \"$HOME/win4wine/.local/bin/w4w\" create \"$HOME/win4wine/.local/assets\" "
+                "     \"$HOME/win4wine/.local/shells/xp\" --home \"$HOME\" "
+                "     --wine \"$HOME/win4wine/.local/wine-box64/bin/wine\"; then "
+                "    ok=1; break; "
+                "  fi; "
+                "  echo \"w4w create attempt $attempt failed, retrying cleanly...\"; "
+                "  sleep 2; "
+                "done; "
+                "[ \"$ok\" = \"1\" ] && "
                 "rm -f .local/shells/xp/dosdevices/h:: .local/shells/xp/dosdevices/H:: && "
                 "ln -sfn \"$HOME\" .local/shells/xp/dosdevices/h: && "
                 "mv -f .local/wine-box64/bin/wineserver.real .local/wine-box64/bin/wineserver && "
@@ -621,7 +633,7 @@ def main():
                 subprocess.run(["systemctl", "reboot"], check=False)
                 time.sleep(10)
 
-        if now - last_draw >= 0.30:
+        if now - last_draw >= 0.65:
             dot_phase = (dot_phase + 1) % 4
             render()
             last_draw = now
