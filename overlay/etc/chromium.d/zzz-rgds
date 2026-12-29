@@ -1,0 +1,21 @@
+# Anbernic RG DS (RK3568, Mali-G52 Panfrost, 3 GB RAM, dual 640x480 screens)
+# Named zzz-rgds so it is sourced STRICTLY AFTER /etc/chromium.d/default-flags!
+export PAN_MESA_DEBUG=noafbc
+
+# Strip Debian's default --enable-gpu-rasterization (which triggers RK3568 Panfrost
+# DATA_INVALID_FAULT / ANGLE EGL context failures when combined with software compositing)
+CHROMIUM_FLAGS="$(printf '%s\n' "$CHROMIUM_FLAGS" | sed 's/--enable-gpu-rasterization//g')"
+
+export CHROMIUM_FLAGS="$CHROMIUM_FLAGS \
+  --disable-gpu \
+  --enable-low-end-device-mode \
+  --num-raster-threads=1 \
+  --renderer-process-limit=2 \
+  --js-flags=--max-old-space-size=320 \
+  --disable-features=Vulkan,MediaRouter,HardwareMediaKeyHandling \
+  --force-device-scale-factor=0.85 \
+  --no-first-run \
+  --disable-sync \
+  --disable-background-networking \
+  --window-position=0,0 \
+  --window-size=640,480"
