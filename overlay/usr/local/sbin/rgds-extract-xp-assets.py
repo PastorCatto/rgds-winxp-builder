@@ -153,71 +153,99 @@ def extract_ntoskrnl_boot(exe_path, dest_dir, install_plymouth=True):
     if 1 not in bmps or 8 not in bmps:
         raise RuntimeError("Missing expected boot bitmaps (1, 8) in ntoskrnl.exe")
 
-    # Find exact trough coordinates inside the 640x480 boot image so the 22x9 blue bar glides cleanly
     bg = bmps[1]
-    trough_ys = [y for y in range(320, 395) if bg.getpixel((318, y)) != (0, 0, 0)]
-    bar_y = (min(trough_ys) + max(trough_ys)) // 2 - 4 if trough_ys else 354
-    trough_xs = [x for x in range(230, 410) if bg.getpixel((x, min(trough_ys))) != (0, 0, 0)] if trough_ys else [256, 379]
-    bar_x_min = min(trough_xs) + 3
-    bar_x_max = max(trough_xs) - 24
 
     if install_plymouth and os.geteuid() == 0:
         os.makedirs(PLYMOUTH_DIR, exist_ok=True)
         bg.save(os.path.join(PLYMOUTH_DIR, "boot_bg.png"))
         bmps[8].save(os.path.join(PLYMOUTH_DIR, "boot_bar.png"))
-        # Mask covers for left/right edges of trough so bar smoothly slides in/out
-        mask = Image.new("RGB", (32, 13), (0, 0, 0))
-        mask.save(os.path.join(PLYMOUTH_DIR, "mask.png"))
 
         with open(os.path.join(PLYMOUTH_DIR, "rgds-xp-boot.plymouth"), "w") as f:
             f.write(
                 "[Plymouth Theme]\n"
-                "Name=RG DS Windows XP Professional Boot\n"
-                "Description=Native 640x480 XP boot animation extracted at runtime from user ISO\n"
+                "Name=RG DS Windows XP Professional Boot (bootvid)\n"
+                "Description=Authentic stepped 12FPS bootvid XP boot animation extracted at runtime from user ISO\n"
                 "ModuleName=script\n\n"
                 "[script]\n"
                 f"ImageDir={PLYMOUTH_DIR}\n"
                 f"ScriptFile={PLYMOUTH_DIR}/rgds-xp-boot.script\n"
             )
+        # Authentic Windows XP bootvid.dll / xfce-winxp-tc whistler.script timing & geometry:
+        # 7 FPS VGA fade-in (18 steps), then 12 FPS discrete 8px chunk-by-chunk stepping!
         with open(os.path.join(PLYMOUTH_DIR, "rgds-xp-boot.script"), "w") as f:
-            f.write(f"""# Native 640x480 Windows XP Professional Boot Screen (extracted from user NTOSKRNL.EX_)
+            f.write("""# Authentic Windows XP bootvid.dll Plymouth script (xfce-winxp-tc whistler timing)
 Window.SetBackgroundTopColor(0.0, 0.0, 0.0);
 Window.SetBackgroundBottomColor(0.0, 0.0, 0.0);
 
-bg = Sprite(Image("boot_bg.png"));
-bg.SetX(0);
-bg.SetY(0);
-bg.SetZ(1);
+x_factor = Window.GetWidth()  / 640;
+y_factor = Window.GetHeight() / 480;
 
-bar_img = Image("boot_bar.png");
-bar = Sprite(bar_img);
-bar.SetY({bar_y});
-bar.SetZ(2);
+fun scaled_x(v) { return v * x_factor; }
+fun scaled_y(v) { return v * y_factor; }
+fun scale_img(img) {
+    if (x_factor == 1 && y_factor == 1) return img;
+    return img.Scale(scaled_x(img.GetWidth()), scaled_y(img.GetHeight()));
+}
 
-# Left & right black masks keep the gliding 3-block bar neatly clipped inside the trough
-mask_img = Image("mask.png");
-mask_l = Sprite(mask_img);
-mask_l.SetX({bar_x_min - 32});
-mask_l.SetY({bar_y - 2});
-mask_l.SetZ(3);
+splash_image = scale_img(Image("boot_bg.png"));
+chunks_image = Image("boot_bar.png");
 
-mask_r = Sprite(mask_img);
-mask_r.SetX({bar_x_max + 22});
-mask_r.SetY({bar_y - 2});
-mask_r.SetZ(3);
+for (i = 0; i < 3; i++) {
+    chunk_images[i] = scale_img(chunks_image.Crop(i * 8, 0, 6, 9));
+    chunk[i] = Sprite();
+    chunk[i].SetImage(chunk_images[i]);
+    chunk[i].SetOpacity(0.0);
+}
 
-x_start = {bar_x_min - 24};
-x_end = {bar_x_max + 24};
-x_cur = x_start;
+splash = Sprite();
+splash.SetImage(splash_image);
+splash.SetOpacity(0.0);
+splash.SetPosition(0, 0, 0);
 
-fun refresh_callback() {{
-    x_cur += 3;
-    if (x_cur > x_end) x_cur = x_start;
-    bar.SetX(x_cur);
-}}
+frame = 0;
+fade_steps = 18;
 
-Plymouth.SetRefreshFunction(refresh_callback);
-bar.SetX(x_start);
+bound_low     = scaled_x(259);
+bound_high    = scaled_x(377);
+chunk_start_x = scaled_x(235);
+chunk_start_y = scaled_y(354);
+chunk_step    = scaled_x(8);
+loop_steps    = 20;
+
+fun refresh_callback_looping() {
+    chunk_origin_x = chunk_start_x + ((frame % loop_steps) * chunk_step);
+    for (i = 0; i < 3; i++) {
+        this_chunk_x = chunk_origin_x + (chunk_step * i);
+        chunk[i].SetPosition(this_chunk_x, chunk_start_y, 1);
+        if (this_chunk_x >= bound_low && this_chunk_x <= bound_high) {
+            chunk[i].SetOpacity(1.0);
+        } else {
+            chunk[i].SetOpacity(0.0);
+        }
+    }
+    frame++;
+}
+
+fun refresh_callback_fade_in() {
+    fade_opacity = (frame % fade_steps) / fade_steps;
+    splash.SetOpacity(fade_opacity);
+    frame++;
+    if (frame >= fade_steps) {
+        splash.SetOpacity(1.0);
+        frame = 0;
+        Plymouth.SetRefreshRate(12);
+        Plymouth.SetRefreshFunction(refresh_callback_looping);
+    }
+}
+
+if (Plymouth.GetMode() == "boot" || Plymouth.GetMode() == "resume") {
+    Plymouth.SetRefreshRate(7);
+    Plymouth.SetRefreshFunction(refresh_callback_fade_in);
+} else {
+    splash.SetOpacity(1.0);
+    Plymouth.SetRefreshRate(12);
+    Plymouth.SetRefreshFunction(refresh_callback_looping);
+}
 """)
         # Update plymouthd.conf directly and rebuild initramfs (uInitrd)
         os.makedirs("/etc/plymouth", exist_ok=True)

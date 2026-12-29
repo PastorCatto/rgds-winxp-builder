@@ -210,6 +210,13 @@ def main():
     # Wizard state: step 0=Welcome/Audio, 1=Wi-Fi, 2=Account/Avatar, 3=Thank You
     step = 0
     unified_mode = True
+    fallback_note = ""
+    if os.path.exists("/var/lib/rgds-setup/stage2-fallback.txt"):
+        try:
+            fallback_note = open("/var/lib/rgds-setup/stage2-fallback.txt").read().strip()
+        except Exception:
+            fallback_note = "Win4Wine bridge was rebuilt from source on-device during Stage 2."
+
     wifi_ssid = current_wifi()
     nets = []
     sel_net = 0
@@ -277,7 +284,12 @@ def main():
                 "Choose your dual-screen display layout and test your internal speakers below, then tap Next.",
                 f_tah13, 560, line_h=20, shadow=(0, 51, 153),
             )
-            draw_balloon(top, dt, "Hi! Welcome to Windows XP.\nTITLE.WMA is playing from your XP ISO. Tap Mute anytime to silence it.")
+            balloon_txt = (
+                f"Welcome! Note: {fallback_note}"
+                if fallback_note
+                else "Hi! Welcome to Windows XP.\nTITLE.WMA is playing from your XP ISO. Tap Mute anytime to silence it."
+            )
+            draw_balloon(top, dt, balloon_txt)
 
             db.text((18, 16), "Step 1 of 4  —  Display Layout & Audio", font=f_sub, fill=(255, 255, 255))
             db.rounded_rectangle((20, 68, 620, 206), radius=6, fill=(104, 134, 220), outline=(170, 194, 245))
@@ -425,7 +437,12 @@ def main():
                 db.text((70, sy + 1), f"{k}:", font=f_tah_b12, fill=(255, 255, 255))
                 db.text((196, sy + 1), v[:48], font=f_tah, fill=(230, 242, 255))
                 sy += 34
-            db.text((44, 362), "TITLE.WMA will stop cleanly as Windows XP starts up.", font=f_tah11, fill=(255, 232, 148))
+            foot_note = (
+                "Note: Win4Wine bridge was built on-device in Stage 2 fallback mode."
+                if fallback_note
+                else "TITLE.WMA will stop cleanly as Windows XP starts up."
+            )
+            db.text((44, 362), foot_note, font=f_tah11, fill=(255, 232, 148))
             draw_footer(bot, db, not finishing, "Finish")
 
         win.blit_pair(top, bot)

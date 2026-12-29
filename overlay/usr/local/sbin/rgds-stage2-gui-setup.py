@@ -126,6 +126,7 @@ def main():
     eta_mins = 8
     status_line = "Preparing Win4Wine + Box64 environment..."
     footer_file = "Initializing..."
+    step_started = time.monotonic()
     install_done = False
     install_error = ""
     reboot_at = None
@@ -166,7 +167,7 @@ def main():
                 dlg_mode = "wifi_list"
 
     def set_prog(s_idx, frac, eta, msg, fn=""):
-        nonlocal step_idx, progress, eta_mins, status_line, footer_file
+        nonlocal step_idx, progress, eta_mins, status_line, footer_file, step_started
         with lock:
             step_idx = s_idx
             progress = frac
@@ -174,6 +175,7 @@ def main():
             status_line = msg
             if fn:
                 footer_file = fn
+            step_started = time.monotonic()
 
     def run_stage2_worker():
         nonlocal install_done, install_error, reboot_at
@@ -225,38 +227,87 @@ def main():
             )
 
             # 4. Build box64-wine wrapper & create XP template prefix HEADLESS (avoids Xvfb wineboot SIGKILL!)
-            #    Also clear any auto-mapped dosdevices/h: created by Wine mountmgr (from 15+ stock eMMC partitions)
-            #    right after `wineserver -w` finishes (when mountmgr has exited) so `w4w create` can symlink
-            #    dosdevices/h: -> $HOME without EEXIST (errno 17)!
+            #    Also clear any auto-mapped dosdevices/h: & h:: created by Wine mountmgr (from /boot or stock
+            #    eMMC partitions) right after `wineserver -w` finishes (when mountmgr has exited) so `w4w create`
+            #    can symlink dosdevices/h: -> $HOME without EEXIST (errno 17), and mountmgr won't reclaim H:!
+            #    Use BOX64_RCFILE=/dev/null during Stage 2 so all 100+ `wine reg add` calls run at full Dynarec speed.
             set_prog(3, 0.56, 4, "Creating Windows XP Wine prefix (headless)...", "wineboot -u")
             run_as_user(
                 "cd ~/win4wine && "
+                "rm -rf .local/wine-box64 .local/shells/xp && "
                 "scripts/box64-wine.sh .local/wine-install .local/wine-box64 --libs /usr/lib/box64-x86_64-linux-gnu && "
                 "sed -i '2i export MALLOC_ARENA_MAX=2' .local/wine-box64/bin/wine .local/wine-box64/bin/wineserver && "
                 "cp .local/wine-box64/bin/wineserver .local/wine-box64/bin/wineserver.real && "
                 "cat > .local/wine-box64/bin/wineserver << 'WRAP'\n"
                 "#!/usr/bin/env bash\n"
+                "if [ \"${RGDS_CREATE_CLEAN_H:-0}\" != \"1\" ] || [ \"${1:-}\" != \"-w\" ]; then\n"
+                "    exec \"$(dirname \"$0\")/wineserver.real\" \"$@\"\n"
+                "fi\n"
                 "\"$(dirname \"$0\")/wineserver.real\" \"$@\"\n"
                 "rc=$?\n"
-                "if [ \"${RGDS_CREATE_CLEAN_H:-0}\" = \"1\" ] && [ \"${1:-}\" = \"-w\" ]; then\n"
-                "    rm -f \"${WINEPREFIX:-}/dosdevices/h:\" \"${WINEPREFIX:-}/dosdevices/H:\" 2>/dev/null || true\n"
+                "if [ -d \"${WINEPREFIX:-}/dosdevices\" ]; then\n"
+                "    rm -f \"${WINEPREFIX}/dosdevices/h::\" \"${WINEPREFIX}/dosdevices/H::\" 2>/dev/null || true\n"
+                "    if [ \"$(readlink \"${WINEPREFIX}/dosdevices/h:\" 2>/dev/null || true)\" != \"$HOME\" ]; then\n"
+                "        rm -f \"${WINEPREFIX}/dosdevices/h:\" \"${WINEPREFIX}/dosdevices/H:\" 2>/dev/null || true\n"
+                "    fi\n"
                 "fi\n"
                 "exit $rc\n"
                 "WRAP\n"
                 "chmod 755 .local/wine-box64/bin/wineserver && "
-                "rm -rf .local/shells/xp && "
-                "env -u DISPLAY RGDS_CREATE_CLEAN_H=1 .local/bin/w4w create .local/assets .local/shells/xp "
+                "env -u DISPLAY BOX64_RCFILE=/dev/null RGDS_CREATE_CLEAN_H=1 .local/bin/w4w create .local/assets .local/shells/xp "
                 "--home \"$HOME\" --wine .local/wine-box64/bin/wine && "
+                "rm -f .local/shells/xp/dosdevices/h:: .local/shells/xp/dosdevices/H:: && "
+                "ln -sfn \"$HOME\" .local/shells/xp/dosdevices/h: && "
                 "mv -f .local/wine-box64/bin/wineserver.real .local/wine-box64/bin/wineserver && "
                 "touch .local/shells/xp/.theme-pending"
             )
 
             # 5. Finish win4wine setup.sh (themes, XP shell, greeter, session)
+            #    Fast path: verify prebuilt .local/bridge + stamp win4wine-sources so setup.sh skips compilers.
+            #    Fallback:  if prebuilt bridge fails verification or setup.sh errors, adjust ETA to ~12 min,
+            #               notify the user on-screen + in Stage 3 OOBE, and rebuild bridge from source on-device!
+            fallback_flag = "/var/lib/rgds-setup/stage2-fallback.txt"
+            if os.path.exists(fallback_flag):
+                os.unlink(fallback_flag)
+
             set_prog(3, 0.76, 2, "Installing XP Luna shell & Welcome greeter...", "scripts/setup.sh")
-            run_as_user(
-                f"cd ~/win4wine && scripts/setup.sh --shell xp --media '{ISO_PATH}' "
-                "--greeter --dpi 96 --jobs 2 --box64-libs /usr/lib/box64-x86_64-linux-gnu"
-            )
+            bridge_ok = subprocess.run(
+                [
+                    "su", "-", SETUP_USER, "-c",
+                    "cd ~/win4wine && [ -x .local/bridge/xp-greeter ] && [ -x bridge-wm/build.sh ] && "
+                    "for f in .local/bridge/*; do "
+                    "  head -c 4 \"$f\" 2>/dev/null | grep -q $'\\x7fELF' || continue; "
+                    "  ldd -r \"$f\" 2>&1 | grep -qE 'not found|undefined symbol' && exit 1; "
+                    "done && bridge-wm/build.sh --state > .local/bridge/win4wine-sources",
+                ],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            ).returncode == 0
+
+            used_fallback = False
+            if bridge_ok:
+                try:
+                    run_as_user(
+                        f"cd ~/win4wine && BOX64_RCFILE=/dev/null scripts/setup.sh --shell xp --media '{ISO_PATH}' "
+                        "--wine-install .local/wine-box64 --greeter --dpi 96 --jobs 2 --box64-libs /usr/lib/box64-x86_64-linux-gnu"
+                    )
+                except Exception:
+                    used_fallback = True
+            else:
+                used_fallback = True
+
+            if used_fallback:
+                set_prog(
+                    3, 0.72, 12,
+                    "Prebuilt bridge fallback: compiling on-device (~10-12 min)...",
+                    "bridge-wm/build.sh",
+                )
+                with open(fallback_flag, "w") as ff:
+                    ff.write("Setup automatically rebuilt the Win4Wine bridge from source on-device during Stage 2.\n")
+                run_as_user(
+                    f"cd ~/win4wine && rm -f .local/bridge/win4wine-sources && "
+                    f"BOX64_RCFILE=/dev/null scripts/setup.sh --shell xp --media '{ISO_PATH}' "
+                    "--wine-install .local/wine-box64 --greeter --dpi 96 --jobs 2 --box64-libs /usr/lib/box64-x86_64-linux-gnu"
+                )
 
             # 6. Apply validated RG DS registry settings (ALSA audio + unified 640x960 UseXRandR=N) & displays
             set_prog(4, 0.88, 1, "Configuring dual touch, 640x960 & RK817 audio...", "rgds-configure-displays")
@@ -316,6 +367,7 @@ def main():
             eta = eta_mins
             sline = status_line
             ffile = footer_file
+            s_elapsed = int(time.monotonic() - step_started)
             done = install_done
             err = install_error
             dmode = dlg_mode
@@ -451,7 +503,8 @@ def main():
                 f_tah, 360, fill=(235, 244, 255), line_h=18,
             )
 
-        db.text((14, 452), f"Working: {ffile[:46]}", font=f_tah11, fill=(195, 214, 255))
+        el_txt = f" ({s_elapsed // 60}m {s_elapsed % 60:02d}s)" if (not done and not err and s_elapsed >= 5) else ""
+        db.text((14, 452), f"Working: {ffile[:36]}{el_txt}", font=f_tah11, fill=(195, 214, 255))
         for i in range(5):
             lvl = (i + dot_phase) % 4
             bot.paste(dots[lvl], (544 + i * 16, 455))

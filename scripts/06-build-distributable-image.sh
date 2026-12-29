@@ -84,6 +84,9 @@ rsync -a --delete "$WINE_CACHE/" "$STAGE/win4wine/.local/wine-install/"
 if [ -d "$BRIDGE_CACHE" ]; then
     mkdir -p "$STAGE/win4wine/.local/bridge"
     rsync -a --delete "$BRIDGE_CACHE/" "$STAGE/win4wine/.local/bridge/"
+    if [ -x "$STAGE/win4wine/bridge-wm/build.sh" ]; then
+        "$STAGE/win4wine/bridge-wm/build.sh" --state > "$STAGE/win4wine/.local/bridge/win4wine-sources" || true
+    fi
 fi
 if [ -f "$MELONDS_SO" ]; then
     mkdir -p "$MNT/etc/skel/.config/retroarch/cores"
