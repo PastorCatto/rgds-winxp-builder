@@ -147,8 +147,12 @@ Reboots cleanly into Stage 3 with runtime-extracted `TITLE.WMA` looping over the
 
 | Category | Input / Indicator | Behavior |
 | :--- | :--- | :--- |
-| **Desktop Mode (default)** | `START` / `HOME` / `D-Pad` / `A` / `B` / `X` | Start Menu / `Alt+Tab` / Arrows / Enter / Esc / `Ctrl+F4` |
-| **Gamepad Toggle** | `SELECT + HOME` | Switch anytime between **Desktop Mode** and **Xbox One Controller Mode** |
+| **Anbernic Button** | Short tap / Hold + `D-Pad Up/Down` | Windows **Start Menu** (`Win`) / Adjust **both displays' brightness** (works in all modes!) |
+| **Home / Back Button** | Short tap / Hold (`≥0.65s`) | `Alt+Tab` (Switch Window) / `Ctrl+Alt+Delete` (Task Manager / Security) |
+| **Mouse Mode Toggle** | Tap `SELECT` | Toggle **Joystick Mouse Mode** (Left Stick = cursor, Right Stick = scroll, `A` = Left-Click, `B` = Right-Click) |
+| **Shoulder Hotkeys** | `L1` / `R1` / `R2` / `L2` | Snap active window **Top** / **Bottom** / **Both Screens** / Toggle **Touch Keyboard** |
+| **Desktop Mode** | `D-Pad` / `A` / `B` / `X` / `START` | Arrows / Enter / Esc / `Ctrl+F4` / Space (Play/Pause) |
+| **Gamepad Toggle** | `SELECT + HOME` (or Tray menu) | Switch anytime between **Desktop Mode** and **Xbox One Controller Mode** |
 | **Touchscreens** | Tap / Long-press (650 ms) | Left-click / Right-click (independent 1:1 on both screens) |
 | **Sleep / Wake** | Close lid or short-press `POWER` | Real `deep` S3 suspend-to-RAM; open lid or press `POWER` to wake |
 | **RetroArch** | `HOME` / `SELECT + START` | Quick Menu / Quit back to Windows XP |

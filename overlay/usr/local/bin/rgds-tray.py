@@ -30,6 +30,7 @@ from gi.repository import Gio, GLib
 
 MODE_PREF_FILE = os.path.expanduser("~/.config/rgds-display-mode")
 XBOX_MODE_FILE = "/run/rgds-gamepad-mode"
+MOUSE_MODE_FILE = "/run/rgds-mouse-mode"
 OSK_BIN = "/usr/local/bin/rgds-osk.py"
 
 ITEM_XML = """<node>
@@ -309,6 +310,7 @@ class X11Controller:
 
         # Atoms
         self.A_ACTIVE = self._atom("_NET_ACTIVE_WINDOW")
+        self.A_CLIENT_LIST = self._atom("_NET_CLIENT_LIST")
         self.A_CLIENTS = self._atom("_NET_CLIENT_LIST_STACKING")
         self.A_STATE = self._atom("_NET_WM_STATE")
         self.A_MAX_V = self._atom("_NET_WM_STATE_MAXIMIZED_VERT")
@@ -319,11 +321,13 @@ class X11Controller:
         self.A_T_DOCK = self._atom("_NET_WM_WINDOW_TYPE_DOCK")
         self.A_NAME = self._atom("_NET_WM_NAME")
         self.A_WM_NAME = self._atom("WM_NAME")
+        self.A_WM_CLASS = self._atom("WM_CLASS")
         self.A_UTF8 = self._atom("UTF8_STRING")
 
         # Separate X connection for outgoing commands so event loop never blocks them
         self.cmd_dpy = x.XOpenDisplay(None)
         self.key_map = {}
+        self.seen_clients = set(self._get_prop_u32(self.dpy, self.root, self.A_CLIENT_LIST))
         self._init_hotkeys()
         self._refresh_active()
 
@@ -431,12 +435,49 @@ class X11Controller:
         t = threading.Thread(target=self._event_loop, daemon=True)
         t.start()
 
+    def _get_win_class(self, dpy, win):
+        atype = ctypes.c_ulong()
+        aformat = ctypes.c_int()
+        nitems = ctypes.c_ulong()
+        after = ctypes.c_ulong()
+        data = ctypes.c_void_p()
+        rc = self.x11.XGetWindowProperty(
+            dpy, win, self.A_WM_CLASS, 0, 128, 0, AnyPropertyType,
+            ctypes.byref(atype), ctypes.byref(aformat),
+            ctypes.byref(nitems), ctypes.byref(after), ctypes.byref(data),
+        )
+        if rc == 0 and data.value and nitems.value > 0:
+            try:
+                return ctypes.string_at(data.value, nitems.value).decode("utf-8", "replace").lower()
+            finally:
+                self.x11.XFree(data)
+        elif data.value:
+            self.x11.XFree(data)
+        return ""
+
+    def _check_new_clients(self):
+        cur = set(self._get_prop_u32(self.dpy, self.root, self.A_CLIENT_LIST))
+        added = cur - self.seen_clients
+        self.seen_clients = cur
+        for w in added:
+            cls = self._get_win_class(self.dpy, w)
+            if "chromium" in cls or "chrome" in cls:
+                # Auto-snap newly launched Chromium browser onto the Top Screen (640x480)
+                def _snap_later(win_id=w):
+                    time.sleep(0.22)
+                    if self._is_manageable_app(self.cmd_dpy, win_id):
+                        self.snap_window("top", win_id)
+                threading.Thread(target=_snap_later, daemon=True).start()
+
     def _event_loop(self):
         ev = XEvent()
         while True:
             self.x11.XNextEvent(self.dpy, ctypes.byref(ev))
-            if ev.type == PropertyNotify and ev.xproperty.atom == self.A_ACTIVE:
-                self._refresh_active()
+            if ev.type == PropertyNotify:
+                if ev.xproperty.atom == self.A_ACTIVE:
+                    self._refresh_active()
+                elif ev.xproperty.atom == self.A_CLIENT_LIST:
+                    self._check_new_clients()
             elif ev.type == KeyPress:
                 action = self.key_map.get(ev.xkey.keycode)
                 if action:
@@ -588,6 +629,22 @@ def toggle_xbox_mode():
     nxt = "desktop" if is_xbox_mode() else "xbox"
     try:
         with open(XBOX_MODE_FILE, "w") as f:
+            f.write(nxt + "\n")
+    except Exception:
+        pass
+
+
+def is_mouse_mode():
+    try:
+        return open(MOUSE_MODE_FILE).read().strip().lower() == "on"
+    except Exception:
+        return False
+
+
+def toggle_mouse_mode():
+    nxt = "off" if is_mouse_mode() else "on"
+    try:
+        with open(MOUSE_MODE_FILE, "w") as f:
             f.write(nxt + "\n")
     except Exception:
         pass
@@ -745,6 +802,7 @@ def main():
     def screen_menu():
         split = is_split_mode()
         xbox = is_xbox_mode()
+        mouse = is_mouse_mode()
         return [
             mi(1, "Send Window -> Top Screen (L1)"),
             mi(2, "Send Window -> Bottom Screen (R1)"),
@@ -754,6 +812,7 @@ def main():
             mi(6, "Split Dual Screens (2x 640x480)", radio=split),
             mi(7, "Unified Tall Screen (1x 640x960)", radio=not split),
             msep(8),
+            mi(10, "Joystick Mouse Mode (Select)", check=mouse),
             mi(9, "Xbox Controller Mode (Select+Home)", check=xbox),
         ]
 
@@ -772,6 +831,8 @@ def main():
             set_display_mode("unified")
         elif mid == 9:
             toggle_xbox_mode()
+        elif mid == 10:
+            toggle_mouse_mode()
         return False
 
     osk_item = TrayItem(

@@ -1,3 +1,5 @@
 # Anbernic RG DS (RK3568, Mali-G52 Panfrost, 3 GB RAM, dual 640x480 screens)
-# Hardware GLES2 compositing + lean process cap + crisp top-screen 640x480 window!
-export CHROMIUM_FLAGS="$CHROMIUM_FLAGS --use-gl=angle --use-angle=gles --enable-gpu-rasterization --ignore-gpu-blocklist --renderer-process-limit=2 --force-device-scale-factor=0.85 --no-first-run --disable-sync --disable-background-networking --window-position=0,0 --window-size=640,480"
+# PAN_MESA_DEBUG=noafbc + disabling GPU rasterization/compositing prevents RK3568 Panfrost
+# DATA_INVALID_FAULT GPU lockups while keeping 640x480 rendering fast & lean on 3 GB RAM!
+export PAN_MESA_DEBUG=noafbc
+export CHROMIUM_FLAGS="$CHROMIUM_FLAGS --disable-gpu-compositing --disable-gpu-rasterization --renderer-process-limit=2 --force-device-scale-factor=0.85 --no-first-run --disable-sync --disable-background-networking --window-position=0,0 --window-size=640,480"

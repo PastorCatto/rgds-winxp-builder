@@ -162,6 +162,8 @@ def finalize_system(display_name, password, pic_name, unified_mode):
     with open(mode_file, "w") as f:
         f.write("unified\n" if unified_mode else "split\n")
     subprocess.run(["chown", "-R", f"{BASE_USER}:{BASE_USER}", cfg_dir], check=False)
+    if os.path.exists("/usr/local/sbin/rgds-setup-desktop-browser.sh"):
+        subprocess.run(["/usr/local/sbin/rgds-setup-desktop-browser.sh", BASE_USER], check=False)
 
     subprocess.run(["alsactl", "store"], stderr=subprocess.DEVNULL, check=False)
     with open(STATE_FILE, "w") as f:
