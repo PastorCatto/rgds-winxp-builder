@@ -200,7 +200,7 @@ def main():
             pics[pn] = Image.open(p).convert("RGB")
 
     # Initialize RK817 stereo speakers & start ambient TITLE.WMA!
-    volume_pct = 90
+    volume_pct = 50
     set_hw_volume(volume_pct)
     music = MusicPlayer(os.path.join(oobe_dir, "title.wma"), os.path.join(oobe_dir, "clickerx.wav"))
     music.start()

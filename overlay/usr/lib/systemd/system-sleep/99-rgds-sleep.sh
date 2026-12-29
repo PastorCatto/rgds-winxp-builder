@@ -11,7 +11,7 @@ case "$1" in
         done
         ;;
     post)
-        /usr/local/sbin/rgds-audio-init.sh 2>/dev/null || true
+        systemctl restart rgds-audio-init.service 2>/dev/null || true
         systemctl start rgds-leds.service 2>/dev/null || true
         (
             sleep 1.5
