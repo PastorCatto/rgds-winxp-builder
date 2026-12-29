@@ -401,7 +401,7 @@ def main():
                 prog = min(prog_ceiling, progress + span * (1.0 - (0.992 ** max(0, s_elapsed))))
             else:
                 prog = progress
-            eta = eta_mins
+            eta = max(1, eta_mins - (s_elapsed // 60)) if (not done and not err and eta_mins > 1) else eta_mins
             sline = status_line
             ffile = footer_file
             dmode = dlg_mode
@@ -537,8 +537,7 @@ def main():
                 f_tah, 360, fill=(235, 244, 255), line_h=18,
             )
 
-        el_txt = f" ({s_elapsed // 60}m {s_elapsed % 60:02d}s)" if (not done and not err and s_elapsed >= 5) else ""
-        db.text((14, 452), f"Working: {ffile[:36]}{el_txt}", font=f_tah11, fill=(195, 214, 255))
+        db.text((14, 452), f"Working: {ffile[:46]}", font=f_tah11, fill=(195, 214, 255))
         for i in range(5):
             lvl = (i + dot_phase) % 4
             bot.paste(dots[lvl], (544 + i * 16, 455))
