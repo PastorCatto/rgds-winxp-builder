@@ -1,0 +1,1233 @@
+From 929f0c9acbcdc45e4f22ea4919fc4c2641b22938 Mon Sep 17 00:00:00 2001
+From: RG DS WinXP Builder <builder@rgds-winxp.local>
+Date: Tue, 29 Dec 2026 15:09:02 -0700
+Subject: [PATCH] win7: add X11 Aero glass compositing in frames.c and toggle
+ in win4wine Settings
+
+---
+ bridge-wm/frames.c                  | 676 +++++++++++++++++++++++++---
+ bridge-wm/wm.c                      |  31 +-
+ docs/windows7.md                    |   4 +-
+ session/setup-window.c              |  27 +-
+ session/supervisor.c                |  30 +-
+ w4w/internal/setuptool/aero_test.go |  49 ++
+ w4w/internal/setuptool/setuptool.go |  32 ++
+ 7 files changed, 780 insertions(+), 69 deletions(-)
+ create mode 100644 w4w/internal/setuptool/aero_test.go
+
+diff --git a/bridge-wm/frames.c b/bridge-wm/frames.c
+index 59cf539..1342bc1 100644
+--- a/bridge-wm/frames.c
++++ b/bridge-wm/frames.c
+@@ -1,4 +1,4 @@
+-/* Whole pictures on the monitor (no tearing).
++/* Whole pictures on the monitor (no tearing), with optional Windows 7 Aero glass.
+  *
+  * Without this X draws straight into the picture that the monitor is showing,
+  * so the edges of a moving window are out of line between two parts of the
+@@ -6,21 +6,34 @@
+  * them together in a picture of its own and has the Present extension show it
+  * when the monitor starts a new one.
+  *
+- * It changes nothing else: windows are opaque, as X draws them, there are no
+- * shadows or effects, and it does not announce a compositing manager
+- * (_NET_WM_CM_Sn), so that applications draw as without it.
++ * By default it changes nothing else: windows are opaque, as X draws them,
++ * there are no shadows or effects, and it does not announce a compositing
++ * manager (_NET_WM_CM_Sn), so that applications draw as without it.
+  *
+- *   frames
++ * With --aero --ipc DIR [--prefix DIR] (win7-session.json "aero_glass"), it
++ * reads glass regions from DIR/aero.tsv (written by bridge-wm/wm.c) and live
++ * DWM colorization from DIR/../ or PREFIX/user.reg, drawing GPU-accelerated
++ * XRender frosted-glass blur, tint, screen-space diagonal specular sheen,
++ * crisp glass bevels, soft drop shadows, and 32-bit ARGB Start Orb blending.
+  *
+- * The supervisor runs it (session.json "tear_free"). It ends with status 3
+- * when something the X server has to offer is missing, or another program
+- * already keeps the windows' pictures.
++ *   frames [--aero --ipc DIR [--prefix DIR]]
++ *
++ * The supervisor runs it (session.json "tear_free" / "aero_glass"). It ends
++ * with status 3 when something the X server has to offer is missing, or
++ * another program already keeps the windows' pictures.
+  */
++#define _GNU_SOURCE
++#include <ctype.h>
++#include <errno.h>
++#include <limits.h>
++#include <poll.h>
+ #include <stdbool.h>
+ #include <stdint.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <sys/inotify.h>
++#include <unistd.h>
+ #include <xcb/xcb.h>
+ #include <xcb/composite.h>
+ #include <xcb/damage.h>
+@@ -31,12 +44,24 @@
+ 
+ #define UNAVAILABLE 3
+ #define BUFFERS 3
++#define MAX_AERO 256
++
++enum aero_kind { AERO_NONE = 0, AERO_FRAME, AERO_GLASS };
++
++struct aero_entry
++{
++    xcb_window_t id;
++    enum aero_kind kind;
++    int active;
++    int bl, br, bt, bb;
++};
+ 
+ struct window
+ {
+     xcb_window_t id;
+     struct window *below;           /* the list goes from the top to the bottom */
+     int x, y, width, height, border;
++    uint8_t depth;
+     xcb_visualid_t visual;
+     bool mapped, damaged;
+     xcb_damage_damage_t damage;
+@@ -66,6 +91,29 @@ static uint32_t serial;
+ static bool waiting;                /* a picture is on its way to the monitor */
+ static bool dirty;                  /* something changed since the last one */
+ 
++/* Aero glass state (active only with --aero) */
++static bool aero_mode;
++static const char *ipc_dir;
++static const char *prefix_dir;
++static int inotify_fd = -1;
++static int ipc_watch = -1;
++static int prefix_watch = -1;
++static struct aero_entry aero_list[MAX_AERO];
++static int aero_count;
++
++/* Live Windows 7 DWM colorization (defaults to classic Aero Sky #74B8FC) */
++static uint8_t dwm_r = 0x74, dwm_g = 0xB8, dwm_b = 0xFC;
++static int dwm_balance = 8;
++static int dwm_opaque = 0;
++
++/* GPU-accelerated XRender Aero scratch surfaces */
++static xcb_render_pictformat_t fmt_argb32 = XCB_NONE;
++static xcb_render_pictformat_t fmt_a8 = XCB_NONE;
++static xcb_pixmap_t blur_half_pm, blur_qtr_pm, blur_ping_pm, sheen_pm;
++static xcb_render_picture_t blur_half_pic, blur_qtr_pic, blur_ping_pic, sheen_pic;
++static xcb_render_picture_t mask_active, mask_inactive, mask_glass, mask_opaque;
++static int blur_w, blur_h;
++
+ static xcb_render_pictformat_t visual_format(xcb_visualid_t visual)
+ {
+     xcb_render_pictscreen_iterator_t s = xcb_render_query_pict_formats_screens_iterator(formats);
+@@ -82,6 +130,26 @@ static xcb_render_pictformat_t visual_format(xcb_visualid_t visual)
+     return XCB_NONE;
+ }
+ 
++static xcb_render_pictformat_t find_standard_format(int depth, bool alpha_only)
++{
++    xcb_render_pictforminfo_iterator_t it = xcb_render_query_pict_formats_formats_iterator(formats);
++    for (; it.rem; xcb_render_pictforminfo_next(&it))
++    {
++        const xcb_render_pictforminfo_t *f = it.data;
++        if (f->type != XCB_RENDER_PICT_TYPE_DIRECT || f->depth != depth) continue;
++        if (alpha_only)
++        {
++            if (f->direct.alpha_mask == 0xff && f->direct.red_mask == 0) return f->id;
++        }
++        else if (f->direct.alpha_mask == 0xff && f->direct.red_mask == 0xff &&
++                 f->direct.green_mask == 0xff && f->direct.blue_mask == 0xff &&
++                 f->direct.alpha_shift == 24 && f->direct.red_shift == 16 &&
++                 f->direct.green_shift == 8 && f->direct.blue_shift == 0)
++            return f->id;
++    }
++    return XCB_NONE;
++}
++
+ static xcb_xfixes_region_t new_region(void)
+ {
+     xcb_xfixes_region_t region = xcb_generate_id(conn);
+@@ -99,11 +167,220 @@ static void changed(xcb_xfixes_region_t region)
+ 
+ static void everything_changed(void)
+ {
+-    xcb_rectangle_t all = {0, 0, width, height};
++    xcb_rectangle_t all = {0, 0, (uint16_t)width, (uint16_t)height};
+     xcb_xfixes_set_region(conn, work, 1, &all);
+     changed(work);
+ }
+ 
++/* Aero metadata & DWM colorization ------------------------------------------- */
++
++static const struct aero_entry *find_aero(xcb_window_t id)
++{
++    for (int i = 0; i < aero_count; i++)
++        if (aero_list[i].id == id) return &aero_list[i];
++    return NULL;
++}
++
++static void reload_aero_tsv(void)
++{
++    if (!ipc_dir) return;
++    char path[PATH_MAX];
++    snprintf(path, sizeof(path), "%s/aero.tsv", ipc_dir);
++    FILE *f = fopen(path, "r");
++    if (!f) return;
++    int n = 0;
++    char line[256];
++    while (n < MAX_AERO && fgets(line, sizeof(line), f))
++    {
++        unsigned long xid = 0;
++        char kind_s[16] = {0};
++        int act = 0, bl = 0, br = 0, bt = 0, bb = 0;
++        if (sscanf(line, "%lx\t%15s\t%d\t%d\t%d\t%d\t%d", &xid, kind_s, &act, &bl, &br, &bt, &bb) == 7)
++        {
++            enum aero_kind k = AERO_NONE;
++            if (!strcmp(kind_s, "frame")) k = AERO_FRAME;
++            else if (!strcmp(kind_s, "glass")) k = AERO_GLASS;
++            if (k != AERO_NONE)
++            {
++                aero_list[n++] = (struct aero_entry){(xcb_window_t)xid, k, act, bl, br, bt, bb};
++            }
++        }
++    }
++    fclose(f);
++    aero_count = n;
++    everything_changed();
++}
++
++static void reload_dwm_color(void)
++{
++    if (!prefix_dir) return;
++    char path[PATH_MAX];
++    snprintf(path, sizeof(path), "%s/user.reg", prefix_dir);
++    FILE *f = fopen(path, "r");
++    if (!f) return;
++    char line[512];
++    bool in_dwm = false;
++    while (fgets(line, sizeof(line), f))
++    {
++        if (line[0] == '[')
++        {
++            in_dwm = (strstr(line, "Software\\\\Microsoft\\\\Windows\\\\DWM]") != NULL);
++            continue;
++        }
++        if (!in_dwm) continue;
++        unsigned long val = 0;
++        if (sscanf(line, "\"ColorizationColor\"=dword:%lx", &val) == 1)
++        {
++            dwm_r = (uint8_t)((val >> 16) & 0xff);
++            dwm_g = (uint8_t)((val >> 8) & 0xff);
++            dwm_b = (uint8_t)(val & 0xff);
++        }
++        else if (sscanf(line, "\"ColorizationColorBalance\"=dword:%lx", &val) == 1)
++            dwm_balance = (int)(val > 100 ? 100 : val);
++        else if (sscanf(line, "\"ColorizationOpaqueBlend\"=dword:%lx", &val) == 1)
++            dwm_opaque = val ? 1 : 0;
++    }
++    fclose(f);
++    everything_changed();
++}
++
++static xcb_render_picture_t make_solid_alpha(uint16_t a)
++{
++    xcb_render_picture_t p = xcb_generate_id(conn);
++    xcb_render_color_t c = {0, 0, 0, a};
++    xcb_render_create_solid_fill(conn, p, c);
++    return p;
++}
++
++static void free_aero_resources(void)
++{
++    if (blur_half_pic) xcb_render_free_picture(conn, blur_half_pic);
++    if (blur_half_pm) xcb_free_pixmap(conn, blur_half_pm);
++    if (blur_qtr_pic) xcb_render_free_picture(conn, blur_qtr_pic);
++    if (blur_qtr_pm) xcb_free_pixmap(conn, blur_qtr_pm);
++    if (blur_ping_pic) xcb_render_free_picture(conn, blur_ping_pic);
++    if (blur_ping_pm) xcb_free_pixmap(conn, blur_ping_pm);
++    if (sheen_pic) xcb_render_free_picture(conn, sheen_pic);
++    if (sheen_pm) xcb_free_pixmap(conn, sheen_pm);
++    blur_half_pic = blur_qtr_pic = blur_ping_pic = sheen_pic = XCB_NONE;
++    blur_half_pm = blur_qtr_pm = blur_ping_pm = sheen_pm = XCB_NONE;
++}
++
++static void set_bilinear(xcb_render_picture_t pic)
++{
++    xcb_render_set_picture_filter(conn, pic, 8, "bilinear", 0, NULL);
++}
++
++static void set_scale_transform(xcb_render_picture_t pic, double sx, double sy, double tx, double ty)
++{
++    xcb_render_transform_t m = {
++        (xcb_render_fixed_t)(sx * 65536.0), 0, (xcb_render_fixed_t)(tx * 65536.0),
++        0, (xcb_render_fixed_t)(sy * 65536.0), (xcb_render_fixed_t)(ty * 65536.0),
++        0, 0, 1 << 16,
++    };
++    xcb_render_set_picture_transform(conn, pic, m);
++}
++
++/* Pre-render subtle screen-space Windows 7 Aero diagonal specular reflection bands. */
++static void build_sheen(void)
++{
++    if (!fmt_argb32 || width <= 0 || height <= 0) return;
++    sheen_pm = xcb_generate_id(conn);
++    xcb_create_pixmap(conn, 32, sheen_pm, screen->root, (uint16_t)width, (uint16_t)height);
++    sheen_pic = xcb_generate_id(conn);
++    xcb_render_create_picture(conn, sheen_pic, sheen_pm, fmt_argb32, 0, NULL);
++
++    uint32_t *px = calloc((size_t)width * (size_t)height, sizeof(uint32_t));
++    if (!px) return;
++    for (int y = 0; y < height; y++)
++    {
++        for (int x = 0; x < width; x++)
++        {
++            /* Diagonal Aero streaks (~56 deg slant, repeating cleanly across screen) */
++            int d = (x * 10 + y * 6) % 240;
++            int a = 0;
++            if (d >= 18 && d < 54)
++            {
++                int dist = abs(d - 36);
++                a = 28 - (dist * 28) / 18;
++            }
++            else if (d >= 64 && d < 82)
++            {
++                int dist = abs(d - 73);
++                a = 18 - (dist * 18) / 9;
++            }
++            else if (d >= 150 && d < 204)
++            {
++                int dist = abs(d - 177);
++                a = 22 - (dist * 22) / 27;
++            }
++            /* Premultiplied ARGB32 pure white specular sheen */
++            if (a > 0)
++            {
++                uint32_t u = (uint32_t)a;
++                px[(size_t)y * (size_t)width + (size_t)x] = (u << 24) | (u << 16) | (u << 8) | u;
++            }
++        }
++    }
++    xcb_gcontext_t gc = xcb_generate_id(conn);
++    xcb_create_gc(conn, gc, sheen_pm, 0, NULL);
++    /* Upload in horizontal strips to stay well below X11 max request length */
++    int strip = 32;
++    for (int y = 0; y < height; y += strip)
++    {
++        int rows = (y + strip <= height) ? strip : (height - y);
++        xcb_put_image(conn, XCB_IMAGE_FORMAT_Z_PIXMAP, sheen_pm, gc,
++                      (uint16_t)width, (uint16_t)rows, 0, (int16_t)y, 0, 32,
++                      (uint32_t)((size_t)width * (size_t)rows * 4),
++                      (const uint8_t *)(px + (size_t)y * (size_t)width));
++    }
++    xcb_free_gc(conn, gc);
++    free(px);
++}
++
++static void make_aero_resources(void)
++{
++    if (!aero_mode) return;
++    free_aero_resources();
++    blur_w = width;
++    blur_h = height;
++    int hw = (width + 1) / 2, hh = (height + 1) / 2;
++    int qw = (hw + 1) / 2, qh = (hh + 1) / 2;
++    if (hw < 1) hw = 1;
++    if (hh < 1) hh = 1;
++    if (qw < 1) qw = 1;
++    if (qh < 1) qh = 1;
++    xcb_render_pictformat_t root_fmt = visual_format(screen->root_visual);
++    uint32_t repeat_pad = XCB_RENDER_REPEAT_PAD;
++
++    blur_half_pm = xcb_generate_id(conn);
++    xcb_create_pixmap(conn, screen->root_depth, blur_half_pm, screen->root, (uint16_t)hw, (uint16_t)hh);
++    blur_half_pic = xcb_generate_id(conn);
++    xcb_render_create_picture(conn, blur_half_pic, blur_half_pm, root_fmt, XCB_RENDER_CP_REPEAT, &repeat_pad);
++    set_bilinear(blur_half_pic);
++
++    blur_qtr_pm = xcb_generate_id(conn);
++    xcb_create_pixmap(conn, screen->root_depth, blur_qtr_pm, screen->root, (uint16_t)qw, (uint16_t)qh);
++    blur_qtr_pic = xcb_generate_id(conn);
++    xcb_render_create_picture(conn, blur_qtr_pic, blur_qtr_pm, root_fmt, XCB_RENDER_CP_REPEAT, &repeat_pad);
++    set_bilinear(blur_qtr_pic);
++
++    blur_ping_pm = xcb_generate_id(conn);
++    xcb_create_pixmap(conn, screen->root_depth, blur_ping_pm, screen->root, (uint16_t)qw, (uint16_t)qh);
++    blur_ping_pic = xcb_generate_id(conn);
++    xcb_render_create_picture(conn, blur_ping_pic, blur_ping_pm, root_fmt, XCB_RENDER_CP_REPEAT, &repeat_pad);
++    set_bilinear(blur_ping_pic);
++
++    build_sheen();
++    if (!mask_active)
++    {
++        mask_active = make_solid_alpha(0x9e00);    /* ~62% window frame over live glass */
++        mask_inactive = make_solid_alpha(0x8200);  /* ~51% inactive frame */
++        mask_glass = make_solid_alpha(0xa800);     /* ~66% taskbar / start menu over glass */
++        mask_opaque = make_solid_alpha(0xe000);    /* ~88% when OpaqueBlend=1 */
++    }
++}
++
+ /* Windows ------------------------------------------------------------------- */
+ 
+ static struct window **place_of(xcb_window_t id)
+@@ -139,10 +416,11 @@ static void update_region(struct window *w)
+     w->region = xcb_generate_id(conn);
+     xcb_xfixes_create_region_from_window(conn, w->region, w->id, XCB_SHAPE_SK_BOUNDING);
+     /* The shape may be larger than the window, which shows only what is inside. */
+-    xcb_rectangle_t inside = {-w->border, -w->border, w->width + 2 * w->border, w->height + 2 * w->border};
++    xcb_rectangle_t inside = {(int16_t)(-w->border), (int16_t)(-w->border),
++                              (uint16_t)(w->width + 2 * w->border), (uint16_t)(w->height + 2 * w->border)};
+     xcb_xfixes_set_region(conn, work, 1, &inside);
+     xcb_xfixes_intersect_region(conn, w->region, work, w->region);
+-    xcb_xfixes_translate_region(conn, w->region, w->x + w->border, w->y + w->border);
++    xcb_xfixes_translate_region(conn, w->region, (int16_t)(w->x + w->border), (int16_t)(w->y + w->border));
+ }
+ 
+ static void map(struct window *w)
+@@ -162,7 +440,7 @@ static void unmap(struct window *w, bool destroyed)
+     w->mapped = false;
+     changed(w->region);
+     drop_pixmap(w);
+-    if (!destroyed) xcb_damage_destroy(conn, w->damage); /* a destroyed window's went with it */
++    if (!destroyed) xcb_damage_destroy(conn, w->damage);
+     w->damage = XCB_NONE;
+ }
+ 
+@@ -183,12 +461,12 @@ static void add(xcb_window_t id)
+         w->width = g->width;
+         w->height = g->height;
+         w->border = g->border_width;
++        w->depth = g->depth;
+         w->visual = a->visual;
+         w->region = new_region();
+         xcb_shape_select_input(conn, id, 1);
+-        w->below = top; /* a new window is on top */
++        w->below = top;
+         top = w;
+-        /* Its MapNotify, if any, is still to come or was before this list was made */
+         if (a->map_state != XCB_MAP_STATE_UNMAPPED) map(w);
+     }
+     free(a);
+@@ -212,7 +490,6 @@ static void restack(struct window *w, xcb_window_t sibling)
+     *place_of(w->id) = below;
+     if (sibling != XCB_NONE && !find(sibling))
+     {
+-        /* Above a window that is not in the list (input only): as the server has it */
+         xcb_query_tree_reply_t *t = xcb_query_tree_reply(conn, xcb_query_tree(conn, screen->root), NULL);
+         xcb_window_t *c = t ? xcb_query_tree_children(t) : NULL;
+         int i = t ? xcb_query_tree_children_length(t) - 1 : -1;
+@@ -232,7 +509,7 @@ static void configure(const xcb_configure_notify_event_t *e)
+     bool resized = e->width != w->width || e->height != w->height || e->border_width != w->border;
+     bool moved = e->x != w->x || e->y != w->y;
+     if (w->mapped && (moved || resized)) changed(w->region);
+-    if (w->mapped && moved && !resized) xcb_xfixes_translate_region(conn, w->region, e->x - w->x, e->y - w->y);
++    if (w->mapped && moved && !resized) xcb_xfixes_translate_region(conn, w->region, (int16_t)(e->x - w->x), (int16_t)(e->y - w->y));
+     w->x = e->x;
+     w->y = e->y;
+     w->width = e->width;
+@@ -240,7 +517,7 @@ static void configure(const xcb_configure_notify_event_t *e)
+     w->border = e->border_width;
+     if (w->mapped && resized)
+     {
+-        drop_pixmap(w); /* X made a new one */
++        drop_pixmap(w);
+         update_region(w);
+     }
+     if (w->mapped && (moved || resized)) changed(w->region);
+@@ -267,12 +544,16 @@ static void make_buffers(void)
+     {
+         struct buffer *b = &buffers[i];
+         b->pixmap = xcb_generate_id(conn);
+-        xcb_create_pixmap(conn, screen->root_depth, b->pixmap, screen->root, width, height);
++        xcb_create_pixmap(conn, screen->root_depth, b->pixmap, screen->root, (uint16_t)width, (uint16_t)height);
+         b->picture = xcb_generate_id(conn);
+-        xcb_render_create_picture(conn, b->picture, b->pixmap, visual_format(screen->root_visual), 0, NULL);
++        uint32_t pad = XCB_RENDER_REPEAT_PAD;
++        xcb_render_create_picture(conn, b->picture, b->pixmap, visual_format(screen->root_visual),
++                                  aero_mode ? XCB_RENDER_CP_REPEAT : 0, aero_mode ? &pad : NULL);
++        if (aero_mode) set_bilinear(b->picture);
+         if (!b->stale) b->stale = new_region();
+         b->busy = false;
+     }
++    make_aero_resources();
+     waiting = false;
+     everything_changed();
+ }
+@@ -284,16 +565,13 @@ static void collect_damage(void)
+         if (!w->mapped || !w->damaged) continue;
+         w->damaged = false;
+         xcb_damage_subtract(conn, w->damage, XCB_NONE, work);
+-        xcb_xfixes_translate_region(conn, work, w->x + w->border, w->y + w->border);
++        xcb_xfixes_translate_region(conn, work, (int16_t)(w->x + w->border), (int16_t)(w->y + w->border));
+         changed(work);
+     }
+ }
+ 
+ static void handle(const xcb_generic_event_t *event);
+ 
+-/* A window has a new picture since its size changed. X gives the newest one, which has
+- * another size again when the window is being sized: keep X from going on, and take in
+- * what has happened until now, so that the picture and the size belong together. */
+ static bool hold_server(void)
+ {
+     struct window *w = top;
+@@ -310,6 +588,237 @@ static bool hold_server(void)
+     return true;
+ }
+ 
++static void ensure_picture(struct window *w)
++{
++    if (w->picture) return;
++    uint32_t mode = XCB_SUBWINDOW_MODE_INCLUDE_INFERIORS;
++    w->pixmap = xcb_generate_id(conn);
++    xcb_composite_name_window_pixmap(conn, w->id, w->pixmap);
++    w->picture = xcb_generate_id(conn);
++    xcb_render_create_picture(conn, w->picture, w->pixmap, visual_format(w->visual),
++                              XCB_RENDER_CP_SUBWINDOW_MODE, &mode);
++}
++
++/* Aero Glass drawing helpers ------------------------------------------------- */
++
++static void draw_shadow(xcb_render_picture_t dst, int x, int y, int w, int h)
++{
++    /* Skip shadow on maximized / edge-to-edge windows */
++    if (w >= width && h >= height - 48) return;
++    static const struct { int pad; int dy; uint16_t a; } rings[] = {
++        {8, 3, 0x1000}, {5, 2, 0x1800}, {3, 1, 0x2200}, {1, 1, 0x2c00},
++    };
++    xcb_xfixes_set_picture_clip_region(conn, dst, XCB_NONE, 0, 0);
++    for (size_t i = 0; i < sizeof(rings) / sizeof(rings[0]); i++)
++    {
++        xcb_render_color_t c = {0, 0, 0, rings[i].a};
++        xcb_rectangle_t r = {
++            (int16_t)(x - rings[i].pad), (int16_t)(y - rings[i].pad + rings[i].dy),
++            (uint16_t)(w + 2 * rings[i].pad), (uint16_t)(h + 2 * rings[i].pad),
++        };
++        xcb_render_fill_rectangles(conn, XCB_RENDER_PICT_OP_OVER, dst, c, 1, &r);
++    }
++}
++
++/* GPU-accelerated dual-scale Kawase frosted glass blur + DWM color tint + diagonal sheen
++ * applied strictly inside glass_rects[0..rect_count-1] on screen. */
++static void apply_aero_glass(xcb_render_picture_t dst, const xcb_rectangle_t *glass_rects, int rect_count,
++                             int bx, int by, int bw, int bh, bool active, bool is_dock_glass)
++{
++    if (rect_count <= 0 || !blur_half_pic || !blur_qtr_pic || !blur_ping_pic) return;
++
++    /* Clamp bounding box to screen */
++    int x1 = bx < 0 ? 0 : bx, y1 = by < 0 ? 0 : by;
++    int x2 = (bx + bw) > width ? width : (bx + bw);
++    int y2 = (by + bh) > height ? height : (by + bh);
++    if (x2 <= x1 || y2 <= y1) return;
++
++    int hx1 = x1 / 2, hy1 = y1 / 2, hw = (x2 - x1 + 3) / 2, hh = (y2 - y1 + 3) / 2;
++    int qx1 = hx1 / 2, qy1 = hy1 / 2, qw = (hw + 3) / 2, qh = (hh + 3) / 2;
++    if (hw < 1) hw = 1;
++    if (hh < 1) hh = 1;
++    if (qw < 1) qw = 1;
++    if (qh < 1) qh = 1;
++
++    /* Pass 1: 2x bilinear downsample dst -> blur_half */
++    xcb_xfixes_set_picture_clip_region(conn, dst, XCB_NONE, 0, 0);
++    set_scale_transform(dst, 2.0, 2.0, 0.0, 0.0);
++    xcb_render_composite(conn, XCB_RENDER_PICT_OP_SRC, dst, XCB_NONE, blur_half_pic,
++                         (int16_t)hx1, (int16_t)hy1, 0, 0, (int16_t)hx1, (int16_t)hy1, (uint16_t)hw, (uint16_t)hh);
++    set_scale_transform(dst, 1.0, 1.0, 0.0, 0.0);
++
++    /* Pass 2: 2x bilinear downsample blur_half -> blur_qtr (4x total) */
++    set_scale_transform(blur_half_pic, 2.0, 2.0, 0.0, 0.0);
++    xcb_render_composite(conn, XCB_RENDER_PICT_OP_SRC, blur_half_pic, XCB_NONE, blur_qtr_pic,
++                         (int16_t)qx1, (int16_t)qy1, 0, 0, (int16_t)qx1, (int16_t)qy1, (uint16_t)qw, (uint16_t)qh);
++    set_scale_transform(blur_half_pic, 1.0, 1.0, 0.0, 0.0);
++
++    /* Pass 3: Kawase diagonal micro-offset ping-pong for silky frosted blur */
++    set_scale_transform(blur_qtr_pic, 1.0, 1.0, 0.65, 0.65);
++    xcb_render_composite(conn, XCB_RENDER_PICT_OP_SRC, blur_qtr_pic, XCB_NONE, blur_ping_pic,
++                         (int16_t)qx1, (int16_t)qy1, 0, 0, (int16_t)qx1, (int16_t)qy1, (uint16_t)qw, (uint16_t)qh);
++    set_scale_transform(blur_ping_pic, 1.0, 1.0, -0.65, -0.65);
++    xcb_render_composite(conn, XCB_RENDER_PICT_OP_SRC, blur_ping_pic, XCB_NONE, blur_qtr_pic,
++                         (int16_t)qx1, (int16_t)qy1, 0, 0, (int16_t)qx1, (int16_t)qy1, (uint16_t)qw, (uint16_t)qh);
++
++    /* Pass 4: Upsample 4x back onto dst clipped strictly to glass_rects */
++    xcb_xfixes_set_region(conn, clip, (uint32_t)rect_count, glass_rects);
++    xcb_xfixes_set_picture_clip_region(conn, dst, clip, 0, 0);
++    set_scale_transform(blur_qtr_pic, 0.25, 0.25, 0.0, 0.0);
++    xcb_render_composite(conn, XCB_RENDER_PICT_OP_SRC, blur_qtr_pic, XCB_NONE, dst,
++                         (int16_t)x1, (int16_t)y1, 0, 0, (int16_t)x1, (int16_t)y1,
++                         (uint16_t)(x2 - x1), (uint16_t)(y2 - y1));
++    set_scale_transform(blur_qtr_pic, 1.0, 1.0, 0.0, 0.0);
++
++    /* Pass 5: Authentic Windows 7 DWM colorization tint (premultiplied!) */
++    double base_a = dwm_opaque ? 0.72 : (is_dock_glass ? 0.42 : (active ? 0.38 : 0.20));
++    base_a += (dwm_balance / 100.0) * 0.16;
++    if (base_a > 0.85) base_a = 0.85;
++    uint16_t ta = (uint16_t)(base_a * 65535.0);
++    xcb_render_color_t tint = {
++        (uint16_t)((dwm_r * 257.0) * base_a),
++        (uint16_t)((dwm_g * 257.0) * base_a),
++        (uint16_t)((dwm_b * 257.0) * base_a),
++        ta,
++    };
++    xcb_render_fill_rectangles(conn, XCB_RENDER_PICT_OP_OVER, dst, tint, (uint32_t)rect_count, glass_rects);
++
++    /* Subtle bright frosted lift on inactive frames (classic Windows 7 pale frost) */
++    if (!active && !is_dock_glass)
++    {
++        xcb_render_color_t frost = {0x2200, 0x2600, 0x2c00, 0x2c00};
++        xcb_render_fill_rectangles(conn, XCB_RENDER_PICT_OP_OVER, dst, frost, (uint32_t)rect_count, glass_rects);
++    }
++
++    /* Pass 6: Screen-space diagonal Aero glass reflection streaks */
++    if (sheen_pic)
++    {
++        xcb_render_composite(conn, XCB_RENDER_PICT_OP_OVER, sheen_pic, XCB_NONE, dst,
++                             (int16_t)x1, (int16_t)y1, 0, 0, (int16_t)x1, (int16_t)y1,
++                             (uint16_t)(x2 - x1), (uint16_t)(y2 - y1));
++    }
++    xcb_xfixes_set_picture_clip_region(conn, dst, XCB_NONE, 0, 0);
++}
++
++static void draw_aero_bevel(xcb_render_picture_t dst, int x, int y, int w, int h, bool active, bool dock_only_top)
++{
++    xcb_xfixes_set_picture_clip_region(conn, dst, XCB_NONE, 0, 0);
++    xcb_render_color_t rim = active ? (xcb_render_color_t){0x0800, 0x1000, 0x1a00, 0x9800}
++                                    : (xcb_render_color_t){0x1800, 0x2000, 0x2800, 0x6000};
++    xcb_render_color_t hi  = active ? (xcb_render_color_t){0x9000, 0xa800, 0xc000, 0x9800}
++                                    : (xcb_render_color_t){0x6800, 0x7400, 0x8000, 0x6800};
++    if (dock_only_top)
++    {
++        xcb_rectangle_t r1 = {(int16_t)x, (int16_t)y, (uint16_t)w, 1};
++        xcb_rectangle_t r2 = {(int16_t)x, (int16_t)(y + 1), (uint16_t)w, 1};
++        xcb_render_fill_rectangles(conn, XCB_RENDER_PICT_OP_OVER, dst, rim, 1, &r1);
++        xcb_render_fill_rectangles(conn, XCB_RENDER_PICT_OP_OVER, dst, hi, 1, &r2);
++        return;
++    }
++    if (w < 4 || h < 4) return;
++    xcb_rectangle_t outer[4] = {
++        {(int16_t)x, (int16_t)y, (uint16_t)w, 1},
++        {(int16_t)x, (int16_t)(y + h - 1), (uint16_t)w, 1},
++        {(int16_t)x, (int16_t)y, 1, (uint16_t)h},
++        {(int16_t)(x + w - 1), (int16_t)y, 1, (uint16_t)h},
++    };
++    xcb_rectangle_t inner[4] = {
++        {(int16_t)(x + 1), (int16_t)(y + 1), (uint16_t)(w - 2), 1},
++        {(int16_t)(x + 1), (int16_t)(y + h - 2), (uint16_t)(w - 2), 1},
++        {(int16_t)(x + 1), (int16_t)(y + 1), 1, (uint16_t)(h - 2)},
++        {(int16_t)(x + w - 2), (int16_t)(y + 1), 1, (uint16_t)(h - 2)},
++    };
++    xcb_render_fill_rectangles(conn, XCB_RENDER_PICT_OP_OVER, dst, rim, 4, outer);
++    xcb_render_fill_rectangles(conn, XCB_RENDER_PICT_OP_OVER, dst, hi, 4, inner);
++}
++
++static void show_aero(struct buffer *b)
++{
++    /* Collect mapped windows in bottom-to-top stacking order so every Aero glass
++     * surface blurs the true live backdrop already rendered underneath it. */
++    struct window *stack[512];
++    int count = 0;
++    for (struct window *w = top; w && count < 512; w = w->below)
++        if (w->mapped) stack[count++] = w;
++
++    xcb_render_color_t black = {0, 0, 0, 0xffff};
++    xcb_rectangle_t all = {0, 0, (uint16_t)width, (uint16_t)height};
++    xcb_xfixes_set_picture_clip_region(conn, b->picture, XCB_NONE, 0, 0);
++    xcb_render_fill_rectangles(conn, XCB_RENDER_PICT_OP_SRC, b->picture, black, 1, &all);
++
++    for (int i = count - 1; i >= 0; i--)
++    {
++        struct window *w = stack[i];
++        ensure_picture(w);
++        int fw = w->width + 2 * w->border;
++        int fh = w->height + 2 * w->border;
++        const struct aero_entry *ae = find_aero(w->id);
++
++        if (ae && ae->kind == AERO_FRAME && fw > ae->bl + ae->br && fh > ae->bt + ae->bb)
++        {
++            draw_shadow(b->picture, w->x, w->y, fw, fh);
++            xcb_rectangle_t gr[4];
++            int gn = 0;
++            if (ae->bt > 0)
++                gr[gn++] = (xcb_rectangle_t){(int16_t)w->x, (int16_t)w->y, (uint16_t)fw, (uint16_t)ae->bt};
++            if (ae->bb > 0)
++                gr[gn++] = (xcb_rectangle_t){(int16_t)w->x, (int16_t)(w->y + fh - ae->bb), (uint16_t)fw, (uint16_t)ae->bb};
++            int mid_h = fh - ae->bt - ae->bb;
++            if (mid_h > 0 && ae->bl > 0)
++                gr[gn++] = (xcb_rectangle_t){(int16_t)w->x, (int16_t)(w->y + ae->bt), (uint16_t)ae->bl, (uint16_t)mid_h};
++            if (mid_h > 0 && ae->br > 0)
++                gr[gn++] = (xcb_rectangle_t){(int16_t)(w->x + fw - ae->br), (int16_t)(w->y + ae->bt), (uint16_t)ae->br, (uint16_t)mid_h};
++
++            apply_aero_glass(b->picture, gr, gn, w->x, w->y, fw, fh, ae->active != 0, false);
++
++            /* Blend frame chrome (titlebar text, icon, glowing Min/Max/Close) over frosted glass */
++            xcb_xfixes_set_region(conn, clip, (uint32_t)gn, gr);
++            xcb_xfixes_intersect_region(conn, clip, w->region, clip);
++            xcb_xfixes_set_picture_clip_region(conn, b->picture, clip, 0, 0);
++            xcb_render_picture_t m = dwm_opaque ? mask_opaque : (ae->active ? mask_active : mask_inactive);
++            xcb_render_composite(conn, XCB_RENDER_PICT_OP_OVER, w->picture, m, b->picture,
++                                 0, 0, 0, 0, (int16_t)w->x, (int16_t)w->y, (uint16_t)fw, (uint16_t)fh);
++
++            /* Crisp opaque client interior */
++            int cw = fw - ae->bl - ae->br, ch = fh - ae->bt - ae->bb;
++            if (cw > 0 && ch > 0)
++            {
++                xcb_rectangle_t cr = {(int16_t)(w->x + ae->bl), (int16_t)(w->y + ae->bt), (uint16_t)cw, (uint16_t)ch};
++                xcb_xfixes_set_region(conn, clip, 1, &cr);
++                xcb_xfixes_intersect_region(conn, clip, w->region, clip);
++                xcb_xfixes_set_picture_clip_region(conn, b->picture, clip, 0, 0);
++                xcb_render_composite(conn, XCB_RENDER_PICT_OP_SRC, w->picture, XCB_NONE, b->picture,
++                                     (int16_t)ae->bl, (int16_t)ae->bt, 0, 0,
++                                     (int16_t)(w->x + ae->bl), (int16_t)(w->y + ae->bt), (uint16_t)cw, (uint16_t)ch);
++            }
++            draw_aero_bevel(b->picture, w->x, w->y, fw, fh, ae->active != 0, false);
++        }
++        else if (ae && ae->kind == AERO_GLASS)
++        {
++            bool is_taskbar = (fw >= width - 4 && fh <= 64);
++            if (!is_taskbar)
++                draw_shadow(b->picture, w->x, w->y, fw, fh);
++            xcb_rectangle_t gr = {(int16_t)w->x, (int16_t)w->y, (uint16_t)fw, (uint16_t)fh};
++            apply_aero_glass(b->picture, &gr, 1, w->x, w->y, fw, fh, true, is_taskbar);
++            xcb_xfixes_set_picture_clip_region(conn, b->picture, w->region, 0, 0);
++            xcb_render_picture_t m = dwm_opaque ? mask_opaque : mask_glass;
++            xcb_render_composite(conn, XCB_RENDER_PICT_OP_OVER, w->picture, m, b->picture,
++                                 0, 0, 0, 0, (int16_t)w->x, (int16_t)w->y, (uint16_t)fw, (uint16_t)fh);
++            draw_aero_bevel(b->picture, w->x, w->y, fw, fh, true, is_taskbar);
++        }
++        else
++        {
++            /* Normal window or 32-bit ARGB layered window (e.g., glowing Windows 7 Start Orb!) */
++            xcb_xfixes_set_picture_clip_region(conn, b->picture, w->region, 0, 0);
++            uint8_t op = (w->depth == 32) ? XCB_RENDER_PICT_OP_OVER : XCB_RENDER_PICT_OP_SRC;
++            xcb_render_composite(conn, op, w->picture, XCB_NONE, b->picture,
++                                 0, 0, 0, 0, (int16_t)w->x, (int16_t)w->y, (uint16_t)fw, (uint16_t)fh);
++        }
++    }
++    xcb_xfixes_set_picture_clip_region(conn, b->picture, XCB_NONE, 0, 0);
++    xcb_xfixes_set_region(conn, b->stale, 0, NULL);
++}
++
+ /* Draws what changed into a free buffer and shows it. */
+ static void show(void)
+ {
+@@ -317,37 +826,36 @@ static void show(void)
+     bool held = hold_server();
+     for (int i = 0; i < BUFFERS && !b; i++)
+         if (!buffers[i].busy) b = &buffers[i];
+-    if (!b) /* again at the next IdleNotify */
++    if (!b)
+     {
+         if (held) xcb_ungrab_server(conn);
+         return;
+     }
+     collect_damage();
+-    /* From the top to the bottom; what a window covers is done. */
+-    for (struct window *w = top; w; w = w->below)
++    if (aero_mode)
++    {
++        show_aero(b);
++    }
++    else
+     {
+-        if (!w->mapped) continue;
+-        if (!w->picture)
++        /* Original upstream top-to-bottom zero-overhead path */
++        for (struct window *w = top; w; w = w->below)
+         {
+-            uint32_t mode = XCB_SUBWINDOW_MODE_INCLUDE_INFERIORS;
+-            w->pixmap = xcb_generate_id(conn);
+-            xcb_composite_name_window_pixmap(conn, w->id, w->pixmap);
+-            w->picture = xcb_generate_id(conn);
+-            xcb_render_create_picture(conn, w->picture, w->pixmap, visual_format(w->visual),
+-                                      XCB_RENDER_CP_SUBWINDOW_MODE, &mode);
++            if (!w->mapped) continue;
++            ensure_picture(w);
++            xcb_xfixes_intersect_region(conn, b->stale, w->region, clip);
++            xcb_xfixes_set_picture_clip_region(conn, b->picture, clip, 0, 0);
++            xcb_render_composite(conn, XCB_RENDER_PICT_OP_SRC, w->picture, XCB_NONE, b->picture, 0, 0, 0, 0,
++                                 (int16_t)w->x, (int16_t)w->y,
++                                 (uint16_t)(w->width + 2 * w->border), (uint16_t)(w->height + 2 * w->border));
++            xcb_xfixes_subtract_region(conn, b->stale, w->region, b->stale);
+         }
+-        xcb_xfixes_intersect_region(conn, b->stale, w->region, clip);
+-        xcb_xfixes_set_picture_clip_region(conn, b->picture, clip, 0, 0);
+-        xcb_render_composite(conn, XCB_RENDER_PICT_OP_SRC, w->picture, XCB_NONE, b->picture, 0, 0, 0, 0, w->x, w->y,
+-                             w->width + 2 * w->border, w->height + 2 * w->border);
+-        xcb_xfixes_subtract_region(conn, b->stale, w->region, b->stale);
++        xcb_render_color_t black = {0, 0, 0, 0xffff};
++        xcb_rectangle_t all = {0, 0, (uint16_t)width, (uint16_t)height};
++        xcb_xfixes_set_picture_clip_region(conn, b->picture, b->stale, 0, 0);
++        xcb_render_fill_rectangles(conn, XCB_RENDER_PICT_OP_SRC, b->picture, black, 1, &all);
++        xcb_xfixes_set_region(conn, b->stale, 0, NULL);
+     }
+-    /* Where no window is */
+-    xcb_render_color_t black = {0, 0, 0, 0xffff};
+-    xcb_rectangle_t all = {0, 0, width, height};
+-    xcb_xfixes_set_picture_clip_region(conn, b->picture, b->stale, 0, 0);
+-    xcb_render_fill_rectangles(conn, XCB_RENDER_PICT_OP_SRC, b->picture, black, 1, &all);
+-    xcb_xfixes_set_region(conn, b->stale, 0, NULL);
+     xcb_present_pixmap(conn, overlay, b->pixmap, ++serial, XCB_NONE, XCB_NONE, 0, 0, XCB_NONE, XCB_NONE, XCB_NONE,
+                        XCB_PRESENT_OPTION_NONE, 0, 0, 0, 0, NULL);
+     if (held) xcb_ungrab_server(conn);
+@@ -440,6 +948,30 @@ static void handle(const xcb_generic_event_t *event)
+     }
+ }
+ 
++static void drain_inotify(void)
++{
++    if (inotify_fd < 0) return;
++    char buf[4096] __attribute__((aligned(__alignof__(struct inotify_event))));
++    bool want_aero = false, want_dwm = false;
++    for (;;)
++    {
++        ssize_t n = read(inotify_fd, buf, sizeof(buf));
++        if (n <= 0) break;
++        for (char *p = buf; p < buf + n; )
++        {
++            struct inotify_event *e = (struct inotify_event *)p;
++            if (e->len > 0)
++            {
++                if (e->wd == ipc_watch && !strcmp(e->name, "aero.tsv")) want_aero = true;
++                else if (e->wd == prefix_watch && !strcmp(e->name, "user.reg")) want_dwm = true;
++            }
++            p += sizeof(*e) + e->len;
++        }
++    }
++    if (want_aero) reload_aero_tsv();
++    if (want_dwm) reload_dwm_color();
++}
++
+ /* Start ---------------------------------------------------------------------- */
+ 
+ static int unavailable(const char *what)
+@@ -454,8 +986,15 @@ static const xcb_query_extension_reply_t *extension(xcb_extension_t *id)
+     return r && r->present ? r : NULL;
+ }
+ 
+-int main(void)
++int main(int argc, char **argv)
+ {
++    for (int i = 1; i < argc; i++)
++    {
++        if (!strcmp(argv[i], "--aero")) aero_mode = true;
++        else if (!strcmp(argv[i], "--ipc") && i + 1 < argc) ipc_dir = argv[++i];
++        else if (!strcmp(argv[i], "--prefix") && i + 1 < argc) prefix_dir = argv[++i];
++    }
++
+     int number;
+     conn = xcb_connect(NULL, &number);
+     if (xcb_connection_has_error(conn)) return unavailable("cannot connect to the X server");
+@@ -480,6 +1019,8 @@ int main(void)
+     free(xcb_render_query_version_reply(conn, xcb_render_query_version(conn, 0, 11), NULL));
+     formats = xcb_render_query_pict_formats_reply(conn, xcb_render_query_pict_formats(conn), NULL);
+     if (!formats || !visual_format(screen->root_visual)) return unavailable("no picture format for the screen");
++    fmt_argb32 = find_standard_format(32, false);
++    fmt_a8 = find_standard_format(8, true);
+ 
+     /* Only one program can do this. */
+     xcb_generic_error_t *error = xcb_request_check(conn, xcb_composite_redirect_subwindows_checked(
+@@ -492,12 +1033,24 @@ int main(void)
+     free(o);
+     work = new_region();
+     clip = new_region();
+-    /* The mouse goes through the overlay to the windows. */
+     xcb_xfixes_set_window_shape_region(conn, overlay, XCB_SHAPE_SK_INPUT, 0, 0, work);
+     xcb_present_select_input(conn, xcb_generate_id(conn), overlay,
+                              XCB_PRESENT_EVENT_MASK_COMPLETE_NOTIFY | XCB_PRESENT_EVENT_MASK_IDLE_NOTIFY);
+ 
+-    /* The windows, and every change from here on */
++    if (aero_mode)
++    {
++        inotify_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
++        if (inotify_fd >= 0)
++        {
++            if (ipc_dir)
++                ipc_watch = inotify_add_watch(inotify_fd, ipc_dir, IN_MOVED_TO | IN_CLOSE_WRITE);
++            if (prefix_dir)
++                prefix_watch = inotify_add_watch(inotify_fd, prefix_dir, IN_MOVED_TO | IN_CLOSE_WRITE);
++        }
++        reload_aero_tsv();
++        reload_dwm_color();
++    }
++
+     uint32_t events = XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY | XCB_EVENT_MASK_STRUCTURE_NOTIFY;
+     xcb_grab_server(conn);
+     xcb_change_window_attributes(conn, screen->root, XCB_CW_EVENT_MASK, &events);
+@@ -508,18 +1061,29 @@ int main(void)
+     xcb_ungrab_server(conn);
+     xcb_flush(conn);
+ 
++    int xfd = xcb_get_file_descriptor(conn);
+     for (;;)
+     {
+         xcb_generic_event_t *event = NULL;
+-        /* All that has happened, then one picture of it */
+-        if (!(event = xcb_poll_for_event(conn)))
++        while ((event = xcb_poll_for_event(conn)))
+         {
+-            if (dirty && !waiting) show();
+-            xcb_flush(conn);
+-            if (!(event = xcb_wait_for_event(conn))) break;
++            handle(event);
++            free(event);
+         }
+-        handle(event);
+-        free(event);
++        if (xcb_connection_has_error(conn)) break;
++        if (dirty && !waiting) show();
++        xcb_flush(conn);
++
++        struct pollfd fds[2];
++        nfds_t nfds = 1;
++        fds[0] = (struct pollfd){.fd = xfd, .events = POLLIN};
++        if (inotify_fd >= 0)
++        {
++            fds[1] = (struct pollfd){.fd = inotify_fd, .events = POLLIN};
++            nfds = 2;
++        }
++        if (poll(fds, nfds, -1) < 0 && errno != EINTR) break;
++        if (nfds == 2 && (fds[1].revents & POLLIN)) drain_inotify();
+     }
+-    return 1; /* the X server ended */
++    return 1;
+ }
+diff --git a/bridge-wm/wm.c b/bridge-wm/wm.c
+index 93d1098..55da89c 100644
+--- a/bridge-wm/wm.c
++++ b/bridge-wm/wm.c
+@@ -194,7 +194,7 @@ static int area[4];
+ #define MONITORS 16
+ static int area_monitors[MONITORS][4], area_of[MONITORS][4], area_count, area_primary;
+ static int area_known;
+-static char *previous_snapshot, *previous_geometry, *previous_classes, *previous_owners, *previous_hung, *previous_pids;
++static char *previous_snapshot, *previous_geometry, *previous_classes, *previous_owners, *previous_hung, *previous_pids, *previous_aero;
+ 
+ /* self.frames: frame (proxy) window -> native client, in insertion order */
+ static struct { xcb_window_t frame, native; } *frames;
+@@ -3649,7 +3649,7 @@ static void kill_process(struct client *c, const char *expected)
+ 
+ static void snapshot(void)
+ {
+-    struct text lines = {0}, classes = {0}, owners = {0}, pids = {0};
++    struct text lines = {0}, classes = {0}, owners = {0}, pids = {0}, aero = {0};
+     xcb_window_t focused = input_focus(), focused_id;
+     /* An XP menu can take focus without changing the EWMH active client.
+      * Do not keep stealing Win32 foreground from that menu back to a proxy. */
+@@ -3660,9 +3660,30 @@ static void snapshot(void)
+     text_add(&classes, "", 0);
+     text_add(&owners, "", 0);
+     text_add(&pids, "", 0);
++    text_add(&aero, "", 0);
+     for (int i = 0; i < client_count; i++)
+     {
+         struct client *c = clients[i];
++        /* Aero glass metadata for bridge-wm/frames.c (--aero):
++         *   XID TAB kind(glass|frame) TAB active TAB left TAB right TAB top TAB bottom */
++        if (!c->hidden && !c->fullscreen && !c->show_desktop)
++        {
++            if (c->kind == KIND_DOCK)
++                text_printf(&aero, "%x\tglass\t1\t0\t0\t0\t0\n", c->id);
++            else if (c->hwnd && c->kind == KIND_POPUP && c->geometry[2] >= 60 && c->geometry[3] >= 40)
++                text_printf(&aero, "%x\tglass\t1\t0\t0\t0\t0\n", c->id);
++            else if (!c->hwnd && c->kind == KIND_NORMAL && c->framed && c->has_extents)
++            {
++                xcb_window_t fid = native_frame(c->id);
++                if (fid)
++                    text_printf(&aero, "%x\tframe\t%d\t%d\t%d\t%d\t%d\n", fid,
++                                c->id == active || c->id == focused_id,
++                                c->extents[0], c->extents[1], c->extents[2], c->extents[3]);
++            }
++            else if (c->hwnd && c->kind == KIND_NORMAL && !is_frame(c->id) && c->geometry[2] >= 120 && c->geometry[3] >= 60)
++                text_printf(&aero, "%x\tframe\t%d\t8\t8\t30\t8\n", c->id,
++                            c->id == active || c->id == focused_id);
++        }
+         if (c->kind != KIND_NORMAL || c->hwnd) continue;
+         /* Owned windows (dialogs) get a frame too, owned by their owner's
+          * frame as in XP, so without a taskbar button. */
+@@ -3682,6 +3703,11 @@ static void snapshot(void)
+         }
+         text_printf(&pids, "%x\t%u\n", c->id, c->pid);
+     }
++    if (!same_text(aero.data, previous_aero))
++    {
++        write_ipc("aero.tmp", "aero.tsv", aero.data, aero.length);
++        replace_text(&previous_aero, aero.data);
++    }
+     if (!same_text(classes.data, previous_classes))
+     {
+         write_ipc("classes.tmp", "classes.tsv", classes.data, classes.length);
+@@ -3703,6 +3729,7 @@ static void snapshot(void)
+         write_ipc("windows.tmp", "windows.tsv", lines.data, lines.length);
+         replace_text(&previous_snapshot, lines.data);
+     }
++    free(aero.data);
+     free(lines.data);
+     free(classes.data);
+     free(owners.data);
+diff --git a/docs/windows7.md b/docs/windows7.md
+index 9b7aa79..722911d 100644
+--- a/docs/windows7.md
++++ b/docs/windows7.md
+@@ -1,7 +1,9 @@
+ # Windows 7 のシェル（実験的）
+ 
+ Windows 7 SP1（x64）の `explorer.exe` とその周りの DLL を、XP のシェルの代わりに動かすセッションです。見た目は
+-「Windows 7 ベーシック」（Aero のテーマを、デスクトップの合成なしで描いたもの）か、「Windows クラシック」です。半透明のガラスなどの Aero の効果はまだありません。
++「Windows 7 ベーシック」（Aero のテーマを、デスクトップの合成なしで描いたもの）、「Windows クラシック」、または
++X11 の `bridge-wm/frames`（`--aero`）による半透明ガラス効果（`win7-session.json` の `"aero_glass": true`。`win4wine の設定` の「シェル選択」タブから切り替え可能）です。
++GPU がある環境では既定で有効になり、窓の枠・タスクバー・スタートメニューの背後をぼかし、レジストリの `ColorizationColor` の色・斜めの反射・影と 32bit 透過のスタートボタンを描きます。
+ XP のシェルと同じ Wine、同じ bridge（ウィンドウマネージャー、代理ウィンドウ、トレイ）、同じ supervisor で動きます。
+ 
+ ```sh
+diff --git a/session/setup-window.c b/session/setup-window.c
+index caf7183..22d671a 100644
+--- a/session/setup-window.c
++++ b/session/setup-window.c
+@@ -33,7 +33,7 @@ enum { ICON = 1 };
+ 
+ enum {
+     ID_TABS = 100, ID_HEAD, ID_VERSION, ID_NEW, ID_LATEST, ID_NOTES, ID_UPDATE, ID_CHECK, ID_DAILY, ID_MASTER,
+-    ID_LIST, ID_X11, ID_WAYLAND, ID_SWITCH, ID_NEXT, ID_ADD,
++    ID_LIST, ID_X11, ID_WAYLAND, ID_AERO, ID_SWITCH, ID_NEXT, ID_ADD,
+     ID_KIND, ID_ISO, ID_BROWSE, ID_FOUND, ID_AFTER,
+     ID_BAR, ID_TEXT, ID_LOG,
+     ID_STATE = 200, /* five of them, and their texts */
+@@ -666,20 +666,22 @@ static void make_shell_page(HWND page)
+ 
+         SendMessageW(list, LVM_INSERTCOLUMNW, i, (LPARAM)&column);
+     }
+-    label(page, T("画面の方式", "Display"), 16, 145, 80, 18, 0);
+-    control(page, L"BUTTON", L"X11", WS_TABSTOP | WS_GROUP | BS_AUTORADIOBUTTON, 100, 143, 70, 20, ID_X11);
+-    control(page, L"BUTTON", T("Wayland（実験的）", "Wayland (experimental)"), BS_AUTORADIOBUTTON, 176, 143, 200, 20, ID_WAYLAND);
++    label(page, T("画面の方式", "Display"), 16, 141, 80, 18, 0);
++    control(page, L"BUTTON", L"X11", WS_TABSTOP | WS_GROUP | BS_AUTORADIOBUTTON, 100, 139, 70, 20, ID_X11);
++    control(page, L"BUTTON", T("Wayland（実験的）", "Wayland (experimental)"), BS_AUTORADIOBUTTON, 176, 139, 200, 20, ID_WAYLAND);
+     EnableWindow(GetDlgItem(page, ID_X11), FALSE);
+     EnableWindow(GetDlgItem(page, ID_WAYLAND), FALSE);
+-    button(page, T("ログアウトして切り替える", "Log Off and Switch"), BS_DEFPUSHBUTTON | WS_GROUP, 16, 174, 170, ID_SWITCH);
+-    button(page, T("次のログインから使う", "Use From the Next Login"), 0, 192, 174, 160, ID_NEXT);
+-    button(page, T("シェルを追加...", "Add a Shell..."), 0, 358, 174, 148, ID_ADD);
++    check_box(page, T("Windows 7 で Aero ガラス効果を使う（X11）", "Use Aero glass effects in Windows 7 (X11)"), 16, 163, 460, ID_AERO);
++    EnableWindow(GetDlgItem(page, ID_AERO), FALSE);
++    button(page, T("ログアウトして切り替える", "Log Off and Switch"), BS_DEFPUSHBUTTON | WS_GROUP, 16, 188, 170, ID_SWITCH);
++    button(page, T("次のログインから使う", "Use From the Next Login"), 0, 192, 188, 160, ID_NEXT);
++    button(page, T("シェルを追加...", "Add a Shell..."), 0, 358, 188, 148, ID_ADD);
+     EnableWindow(GetDlgItem(page, ID_SWITCH), FALSE);
+     EnableWindow(GetDlgItem(page, ID_NEXT), FALSE);
+     EnableWindow(GetDlgItem(page, ID_ADD), FALSE);
+     label(page, T("ログイン画面も、選んだシェルのものに変更されます。ファイルとシェルに依存しないアプリケーションと設定は共通です。",
+                   "The login screen changes to the chosen shell's too. Files, and the programs and settings that do not belong to a shell, are the same in all of them."),
+-          16, 212, 490, 40, 0);
++          16, 222, 490, 40, 0);
+ }
+ 
+ static int selected_shell(void)
+@@ -717,6 +719,7 @@ static void selection_changed(void)
+     before = chosen;
+     EnableWindow(GetDlgItem(pages[1], ID_X11), there);
+     EnableWindow(GetDlgItem(pages[1], ID_WAYLAND), wayland);
++    EnableWindow(GetDlgItem(pages[1], ID_AERO), there && !wcscmp(shells[chosen].key, L"win7") && !IsDlgButtonChecked(pages[1], ID_WAYLAND));
+     choice_changed();
+ }
+ 
+@@ -731,6 +734,7 @@ static void show_status(const struct reply *reply)
+     SetDlgItemTextW(pages[0], ID_VERSION, text);
+     CheckDlgButton(pages[0], ID_DAILY, number(reply, "daily"));
+     CheckDlgButton(pages[0], ID_MASTER, number(reply, "master"));
++    CheckDlgButton(pages[1], ID_AERO, number(reply, "aero"));
+     value(reply, "current", in_use, ARRAYSIZE(in_use));
+     value(reply, "display", text, ARRAYSIZE(text));
+     on_wayland = !wcscmp(text, L"wayland");
+@@ -934,8 +938,15 @@ static INT_PTR CALLBACK main_procedure(HWND hwnd, UINT message, WPARAM wparam, L
+                 IsDlgButtonChecked(pages[0], ID_DAILY) ? L"1" : L"0", "master",
+                 IsDlgButtonChecked(pages[0], ID_MASTER) ? L"1" : L"0", NULL);
+             break;
++        case ID_AERO:
++            ask(hwnd, 0, L"settings", "daily", IsDlgButtonChecked(pages[0], ID_DAILY) ? L"1" : L"0",
++                "master", IsDlgButtonChecked(pages[0], ID_MASTER) ? L"1" : L"0",
++                "aero", IsDlgButtonChecked(pages[1], ID_AERO) ? L"1" : L"0", NULL);
++            break;
+         case ID_X11:
+         case ID_WAYLAND:
++            if ((i = selected_shell()) >= 0)
++                EnableWindow(GetDlgItem(pages[1], ID_AERO), *shells[i].state && !wcscmp(shells[i].key, L"win7") && !IsDlgButtonChecked(pages[1], ID_WAYLAND));
+             choice_changed();
+             break;
+         case ID_SWITCH:
+diff --git a/session/supervisor.c b/session/supervisor.c
+index ce081f1..7150fa9 100644
+--- a/session/supervisor.c
++++ b/session/supervisor.c
+@@ -95,6 +95,7 @@ static struct {
+     GArray *due;
+     bool composite;
+     bool tear_free;
++    bool aero_glass;
+     GArray *wm_starts;
+     char **shutdown_command, **reboot_command;
+     Screen *guard;
+@@ -1136,17 +1137,39 @@ static bool tear_free(Json *config)
+     return value && value->type != J_NULL ? json_truthy(config, "tear_free", false) : real_gpu();
+ }
+ 
++/* win7-session.json "aero_glass": frosted glass blur, tint, sheen and shadows
++ * in bridge-wm/frames.c on X11 when a real GPU draws the screen. */
++static bool aero_glass(Json *config)
++{
++    if (!S.win7 || S.compositor)
++        return false;
++    Json *value = json_get(config, "aero_glass");
++    return value && value->type != J_NULL ? json_truthy(config, "aero_glass", false) : real_gpu();
++}
++
+ /* X draws straight into the picture that the monitor is showing, so a moving
+  * window's edges are out of line between two parts of the screen (tearing).
+- * bridge-wm/frames.c shows whole pictures in step with the monitor. */
++ * bridge-wm/frames.c shows whole pictures in step with the monitor (and draws
++ * Windows 7 Aero glass effects when run with --aero). */
+ static Proc *start_frames(void)
+ {
+-    if (!S.tear_free || S.compositor)
++    if ((!S.tear_free && !S.aero_glass) || S.compositor)
+         return NULL;
+     char *program = bridge("frames");
+     Proc *p = NULL;
+     if (is_executable(program)) {
+         char **command = strv_new(program, NULL);
++        if (S.aero_glass) {
++            strv_append(&command, "--aero");
++            if (S.ipc) {
++                strv_append(&command, "--ipc");
++                strv_append(&command, S.ipc);
++            }
++            if (S.prefix) {
++                strv_append(&command, "--prefix");
++                strv_append(&command, S.prefix);
++            }
++        }
+         p = spawn(command, "frames");
+         g_strfreev(command);
+     } else
+@@ -2370,6 +2393,9 @@ static void setup(const char *config_path)
+     if (window_snap(S.config))
+         S.env = env_set(S.env, "WIN4WINE_WINDOW_SNAP", "1");
+     S.tear_free = tear_free(S.config);
++    S.aero_glass = aero_glass(S.config);
++    if (S.aero_glass)
++        S.env = env_set(S.env, "WIN4WINE_COMPOSITED", "1");
+     Json *im = json_get(S.config, "input_method");
+     if (im && im->type != J_NULL && !(im->type == J_STRING && !strcmp(im->string, "fcitx5")))
+         fatal("Unsupported input_method");
+diff --git a/w4w/internal/setuptool/aero_test.go b/w4w/internal/setuptool/aero_test.go
+new file mode 100644
+index 0000000..0861f33
+--- /dev/null
++++ b/w4w/internal/setuptool/aero_test.go
+@@ -0,0 +1,49 @@
++package setuptool
++
++import (
++	"os"
++	"path/filepath"
++	"testing"
++)
++
++func TestAeroGlassSettingRoundTrip(t *testing.T) {
++	dir := t.TempDir()
++	cfgDir := filepath.Join(dir, "config")
++	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
++		t.Fatal(err)
++	}
++	cfgPath := filepath.Join(cfgDir, "win7-session.json")
++	if err := os.WriteFile(cfgPath, []byte("{\n  \"shell\": \"win7\",\n  \"locale\": \"en_US.UTF-8\"\n}\n"), 0o644); err != nil {
++		t.Fatal(err)
++	}
++
++	tool := &Tool{Root: dir, Config: cfgDir, Home: dir}
++
++	// Default when aero_glass is omitted is enabled (true)
++	if !tool.aeroGlass() {
++		t.Fatal("expected aeroGlass() default true when key is absent")
++	}
++
++	// Disabling persists false without clobbering sibling keys
++	if err := tool.setAeroGlass(false); err != nil {
++		t.Fatal(err)
++	}
++	if tool.aeroGlass() {
++		t.Fatal("expected aeroGlass() false after setAeroGlass(false)")
++	}
++	var raw map[string]any
++	if !load(cfgPath, &raw) || raw["locale"] != "en_US.UTF-8" || raw["shell"] != "win7" {
++		t.Fatalf("existing win7-session.json keys were altered: %#v", raw)
++	}
++
++	// Re-enabling sets aero_glass=true and tear_free=true
++	if err := tool.setAeroGlass(true); err != nil {
++		t.Fatal(err)
++	}
++	if !tool.aeroGlass() {
++		t.Fatal("expected aeroGlass() true after setAeroGlass(true)")
++	}
++	if !load(cfgPath, &raw) || raw["tear_free"] != true {
++		t.Fatalf("expected tear_free=true when aero_glass is enabled: %#v", raw)
++	}
++}
+diff --git a/w4w/internal/setuptool/setuptool.go b/w4w/internal/setuptool/setuptool.go
+index acd0397..b6c483c 100644
+--- a/w4w/internal/setuptool/setuptool.go
++++ b/w4w/internal/setuptool/setuptool.go
+@@ -289,11 +289,38 @@ func display(wayland bool) string {
+ 	return "X11"
+ }
+ 
++func (t *Tool) aeroGlass() bool {
++	var cfg map[string]any
++	if !load(filepath.Join(t.Config, "win7-session.json"), &cfg) {
++		return true
++	}
++	v, ok := cfg["aero_glass"]
++	if !ok {
++		return true
++	}
++	b, ok := v.(bool)
++	return !ok || b
++}
++
++func (t *Tool) setAeroGlass(on bool) error {
++	path := filepath.Join(t.Config, "win7-session.json")
++	var cfg map[string]any
++	if !load(path, &cfg) || cfg == nil {
++		return nil
++	}
++	cfg["aero_glass"] = on
++	if on {
++		cfg["tear_free"] = true
++	}
++	return save(path, cfg)
++}
++
+ func (t *Tool) status(w words, a *answer) {
+ 	s := t.settings()
+ 	a.add("version", t.inUse())
+ 	a.add("daily", flag(s.Daily))
+ 	a.add("master", flag(s.Master))
++	a.add("aero", flag(t.aeroGlass()))
+ 	current := t.current()
+ 	next, wayland := t.next()
+ 	a.add("current", current)
+@@ -474,6 +501,11 @@ func (t *Tool) serve(r request) *answer {
+ 		if err := save(t.state("settings.json"), s); err != nil {
+ 			fail(err.Error())
+ 		}
++		if v, ok := r["aero"]; ok {
++			if err := t.setAeroGlass(v == "1"); err != nil {
++				fail(err.Error())
++			}
++		}
+ 	case "probe":
+ 		key, text := Probe(r["media"], w.ja)
+ 		a.add("shell", key)
+-- 
+2.47.3
+
