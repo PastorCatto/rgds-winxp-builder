@@ -1,2 +1,8 @@
 # Allow desktop user, RetroArch, DraStic, and Wine full access to unified RG DS Xbox One controller
 SUBSYSTEM=="input", ATTRS{name}=="Microsoft X-Box One pad", MODE="0666", TAG+="uaccess"
+
+# Hide raw split hardware input devices from non-root apps (exclusively grabbed by rgds-gamepad.service)
+# so our unified Microsoft X-Box One pad is ALWAYS Pad #0 / Player 1 in RetroArch, SDL2, and Wine!
+SUBSYSTEM=="input", ATTRS{name}=="gpio-keys-control", GROUP="root", MODE="0600", ENV{ID_INPUT_JOYSTICK}=""
+SUBSYSTEM=="input", ATTRS{name}=="adc-joystick", GROUP="root", MODE="0600", ENV{ID_INPUT_JOYSTICK}=""
+SUBSYSTEM=="input", ATTRS{name}=="adc-keys-home", GROUP="root", MODE="0600", ENV{ID_INPUT_JOYSTICK}=""

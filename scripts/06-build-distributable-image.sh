@@ -27,6 +27,7 @@ W4W_BIN="$CACHE_ROOT/win4wine-v0.21.0/w4w-linux-arm64"
 BRIDGE_CACHE="$CACHE_ROOT/bridge-arm64"
 BOX64_DEB="$(ls "$CACHE_ROOT"/box64/box64-generic-arm_*.deb 2>/dev/null | head -n1 || true)"
 MELONDS_SO="$CACHE_ROOT/emulators/libretro/melondsds_libretro.so"
+RA_PACKS_DIR="$CACHE_ROOT/emulators/retroarch-packs"
 
 for req in "$ARMBIAN_XZ" "$WIN4WINE_SRC" "$WINE_CACHE" "$W4W_BIN" "$BOX64_DEB"; do
     if [ -z "$req" ] || [ ! -e "$req" ]; then
@@ -91,6 +92,11 @@ fi
 if [ -f "$MELONDS_SO" ]; then
     mkdir -p "$MNT/etc/skel/.config/retroarch/cores"
     install -m 755 "$MELONDS_SO" "$MNT/etc/skel/.config/retroarch/cores/melondsds_libretro.so"
+fi
+mkdir -p "$MNT/etc/skel/ROMs"/{NDS,GBA,GBC,GB,SNES,NES,Genesis}
+if [ -d "$RA_PACKS_DIR" ]; then
+    mkdir -p "$MNT/opt/rgds-xp/retroarch-packs"
+    cp -f "$RA_PACKS_DIR"/*.zip "$MNT/opt/rgds-xp/retroarch-packs/" 2>/dev/null || true
 fi
 
 # Initialize first-boot state machine = stage1 & disable Armbian's text firstrun wizard
@@ -161,6 +167,26 @@ mkdir -p /etc/skel/.config/retroarch/cores
 for so in /usr/lib/aarch64-linux-gnu/libretro/*_libretro.so; do
     [ -f "$so" ] && ln -sf "$so" "/etc/skel/.config/retroarch/cores/$(basename "$so")"
 done
+# Unpack full official Libretro frontend assets, GLSL shaders, RDB databases & external controller autoconfigs
+if [ -d /opt/rgds-xp/retroarch-packs ]; then
+    if [ -f /opt/rgds-xp/retroarch-packs/assets.zip ]; then
+        mkdir -p /usr/share/libretro/assets
+        7z x -y -o/usr/share/libretro/assets /opt/rgds-xp/retroarch-packs/assets.zip >/dev/null || true
+    fi
+    if [ -f /opt/rgds-xp/retroarch-packs/shaders_glsl.zip ]; then
+        mkdir -p /usr/share/libretro/shaders/shaders_glsl
+        7z x -y -o/usr/share/libretro/shaders/shaders_glsl /opt/rgds-xp/retroarch-packs/shaders_glsl.zip >/dev/null || true
+    fi
+    if [ -f /opt/rgds-xp/retroarch-packs/database-rdb.zip ]; then
+        mkdir -p /usr/share/libretro/database/rdb
+        7z x -y -o/usr/share/libretro/database/rdb /opt/rgds-xp/retroarch-packs/database-rdb.zip >/dev/null || true
+    fi
+    if [ -f /opt/rgds-xp/retroarch-packs/autoconfig.zip ]; then
+        mkdir -p /etc/skel/.config/retroarch/autoconfig
+        7z x -aos -o/etc/skel/.config/retroarch/autoconfig /opt/rgds-xp/retroarch-packs/autoconfig.zip >/dev/null || true
+    fi
+    rm -rf /opt/rgds-xp/retroarch-packs
+fi
 for d in /usr/share/applications/com.libretro.RetroArch.desktop /usr/share/applications/retroarch.desktop; do
     [ -f "$d" ] && sed -i "s|^Exec=retroarch|Exec=/usr/local/bin/rgds-retroarch|" "$d"
 done

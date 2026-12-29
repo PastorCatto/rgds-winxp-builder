@@ -12,5 +12,7 @@ cleanup() {
 trap cleanup EXIT INT TERM HUP
 mkdir -p /run/rgds-gamepad-locks 2>/dev/null || true
 : > "$LOCK" 2>/dev/null || true
+# Give rgds-gamepad.service a moment to switch out of Desktop Pad2Key mode before launch
+sleep 0.25
 "$@"
 exit $?

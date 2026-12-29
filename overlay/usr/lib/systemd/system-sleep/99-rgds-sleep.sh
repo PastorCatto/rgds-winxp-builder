@@ -15,8 +15,12 @@ case "$1" in
         systemctl start rgds-leds.service 2>/dev/null || true
         (
             sleep 1.5
-            XAUTH="$(ls /var/run/lightdm/root/:0 /home/*/.Xauthority 2>/dev/null | head -n1)"
-            DISPLAY=:0 XAUTHORITY="$XAUTH" /usr/local/bin/rgds-map-touch.sh 2>/dev/null || true
+            for sock in /tmp/.X11-unix/X*; do
+                [ -S "$sock" ] || continue
+                DISP=":${sock##*X}"
+                XAUTH="$(ls /var/run/lightdm/root/"$DISP" /home/*/.Xauthority 2>/dev/null | head -n1)"
+                DISPLAY="$DISP" XAUTHORITY="$XAUTH" /usr/local/bin/rgds-map-touch.sh 2>/dev/null || true
+            done
         ) &
         ;;
 esac
