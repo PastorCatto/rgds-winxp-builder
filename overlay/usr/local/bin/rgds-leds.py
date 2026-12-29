@@ -1,34 +1,35 @@
 #!/usr/bin/env python3
 """
-Anbernic RG DS Physical Indicator LED Daemon (Battery % + Wi-Fi Status).
+Anbernic RG DS Physical Indicator LED Daemon (Battery % + Wi-Fi Activity).
 
-Drives the RK3568 RG DS hardware PWM LEDs (/sys/class/leds/):
-  - green:power    (0..255 PWM)
-  - amber:charging (0..255 PWM)
-  - red:status     (0..255 PWM)
-
-Behavior (configurable via /etc/rgds-leds.conf):
-  - Power / Battery indicator:
-      * >= 50%  : Green
-      * 20-49%  : Warm Yellow-Amber blend (green + amber)
-      * 10-19%  : Solid Amber (low battery)
-      * < 10%   : Blinking Amber (critical battery)
-      * Charging: Gentle pulse when USB-C charger is connected
-  - Wi-Fi indicator (red:status + optional rtw88 activity):
-      * Wi-Fi radio disabled / rfkill off : OFF (0)
-      * Wi-Fi enabled & connected         : Soft dim pulse / ready (low brightness 24)
-      * Wi-Fi enabled & dropped / no link : Bright RED (255)
+Verified physical light-pipe diode wiring on Anbernic RG DS (RK3568):
+  - TOP light pipe (bi-color Green + Red PWM):
+      * green:power (0..255 PWM) + red:status (0..255 PWM)
+      * Drives Battery % multi-color gradient:
+          >= 60% : Green
+          35-59% : Smooth Green -> Yellow blend
+          15-34% : Smooth Yellow -> Orange blend
+          8-14%  : Solid Red
+          < 8%   : Blinking Red (critical)
+          Charging: Gentle breathing pulse of the current battery % color
+  - BOTTOM light pipe (single-color Amber PWM):
+      * amber:charging (0..255 PWM, kernel mac80211 `phy0tpt` trigger)
+      * Wi-Fi connected    : kernel `phy0tpt` (steady Amber, blinks with real TX/RX activity!)
+      * Wi-Fi disconnected : OFF (trigger=none, brightness=0)
+      * Wi-Fi disabled     : OFF (trigger=none, brightness=0)
 """
-import os
 import subprocess
 import time
 
-LED_GREEN = "/sys/class/leds/green:power/brightness"
-LED_AMBER = "/sys/class/leds/amber:charging/brightness"
-LED_RED = "/sys/class/leds/red:status/brightness"
+LED_TOP_GREEN = "/sys/class/leds/green:power"
+LED_TOP_RED = "/sys/class/leds/red:status"
+LED_BOT_AMBER = "/sys/class/leds/amber:charging"
+
 BAT_CAP = "/sys/class/power_supply/rk817-battery/capacity"
 CHG_ONLINE = "/sys/class/power_supply/rk817-charger/online"
-WLAN_STATE = "/sys/class/net/wlan0/operstate"
+WLAN_OPER = "/sys/class/net/wlan0/operstate"
+WLAN_CARRIER = "/sys/class/net/wlan0/carrier"
+WLAN_FLAGS = "/sys/class/net/wlan0/flags"
 
 
 def read_str(path, default=""):
@@ -39,8 +40,7 @@ def read_str(path, default=""):
         return default
 
 
-def set_led(path, val):
-    val = max(0, min(255, int(val)))
+def write_str(path, val):
     try:
         with open(path, "w") as f:
             f.write(f"{val}\n")
@@ -48,50 +48,45 @@ def set_led(path, val):
         pass
 
 
-def wifi_state():
-    """Returns 'disabled' | 'connected' | 'dropped'."""
-    # Check rfkill / NetworkManager radio state
+def set_brightness(led_dir, val):
+    write_str(f"{led_dir}/brightness", max(0, min(255, int(val))))
+
+
+def set_trigger(led_dir, trig):
+    write_str(f"{led_dir}/trigger", trig)
+
+
+def wifi_connected():
+    """Returns True only when Wi-Fi radio is enabled and wlan0 has an active link."""
     try:
         out = subprocess.check_output(
             ["nmcli", "radio", "wifi"], stderr=subprocess.DEVNULL, text=True, timeout=2
         ).strip().lower()
         if out == "disabled":
-            return "disabled"
+            return False
     except Exception:
         pass
 
-    # Check if wlan0 exists and is administratively UP
-    flags = read_str("/sys/class/net/wlan0/flags", "")
+    flags = read_str(WLAN_FLAGS, "")
     if not flags:
-        return "disabled"
+        return False
     try:
         if (int(flags, 16) & 0x1) == 0:  # IFF_UP not set
-            return "disabled"
+            return False
     except ValueError:
-        pass
+        return False
 
-    oper = read_str(WLAN_STATE, "down").lower()
-    if oper == "up":
-        # Confirm default route / IPv4 carrier
-        carrier = read_str("/sys/class/net/wlan0/carrier", "0")
-        if carrier == "1":
-            return "connected"
-    return "dropped"
+    return read_str(WLAN_OPER, "down").lower() == "up" and read_str(WLAN_CARRIER, "0") == "1"
 
 
 def main():
-    # Ensure kernel triggers are set to none so we own PWM smoothly
-    for p in (LED_GREEN, LED_AMBER, LED_RED):
-        trig = p.replace("/brightness", "/trigger")
-        try:
-            with open(trig, "w") as f:
-                f.write("none\n")
-        except OSError:
-            pass
+    # Take manual PWM ownership of top bi-color (green + red) LED
+    set_trigger(LED_TOP_GREEN, "none")
+    set_trigger(LED_TOP_RED, "none")
 
     tick = 0
     last_wifi_check = 0.0
-    wstate = "connected"
+    wifi_up = None
 
     while True:
         now = time.monotonic()
@@ -99,36 +94,47 @@ def main():
         cap = int(cap_s) if cap_s.isdigit() else 100
         charging = read_str(CHG_ONLINE, "0") == "1"
 
-        if now - last_wifi_check >= 2.0:
-            wstate = wifi_state()
+        # --- TOP LED (bi-color Green + Red): Battery % color gradient ---
+        if charging:
+            phase = tick % 12
+            pulse = 0.50 + 0.50 * (phase / 5.0 if phase < 6 else (11 - phase) / 5.0)
+        else:
+            pulse = 1.0
+
+        if cap >= 60:
+            g_val, r_val = int(220 * pulse), 0
+        elif cap >= 35:
+            # Smooth Green -> Yellow (59% -> 35%)
+            t = (60 - cap) / 25.0
+            g_val = int(220 * pulse)
+            r_val = int((60 + 160 * t) * pulse)
+        elif cap >= 15:
+            # Smooth Yellow -> Orange (34% -> 15%)
+            t = (35 - cap) / 20.0
+            g_val = int((180 - 145 * t) * pulse)
+            r_val = int(245 * pulse)
+        elif cap >= 8:
+            # Low battery: solid Red
+            g_val, r_val = 0, int(255 * pulse)
+        else:
+            # Critical < 8%: rapid blinking Red
+            g_val, r_val = 0, (255 if (tick % 2 == 0) else 0)
+
+        set_brightness(LED_TOP_GREEN, g_val)
+        set_brightness(LED_TOP_RED, r_val)
+
+        # --- BOTTOM LED (Amber): Wi-Fi activity blink when connected, OFF when disconnected ---
+        if now - last_wifi_check >= 1.5:
+            cur_up = wifi_connected()
+            if cur_up != wifi_up:
+                wifi_up = cur_up
+                if wifi_up:
+                    # Kernel mac80211 throughput trigger: blinks live with real TX/RX packets!
+                    set_trigger(LED_BOT_AMBER, "phy0tpt")
+                else:
+                    set_trigger(LED_BOT_AMBER, "none")
+                    set_brightness(LED_BOT_AMBER, 0)
             last_wifi_check = now
-
-        # Battery / Power LED color based on percentage
-        pulse = 1.0 if not charging else (0.55 + 0.45 * ((tick % 6) / 5.0 if (tick % 12) < 6 else (11 - (tick % 12)) / 5.0))
-        if cap >= 50:
-            g_val, a_val = int(220 * pulse), 0
-        elif cap >= 20:
-            # Smooth transition from green -> amber
-            t = (50 - cap) / 30.0
-            g_val = int(200 * (1.0 - t * 0.7) * pulse)
-            a_val = int(230 * (0.3 + t * 0.7) * pulse)
-        elif cap >= 10:
-            g_val, a_val = 0, int(255 * pulse)
-        else:
-            # Critical < 10%: blink amber rapidly
-            g_val, a_val = 0, (255 if (tick % 2 == 0) else 0)
-
-        set_led(LED_GREEN, g_val)
-        set_led(LED_AMBER, a_val)
-
-        # Wi-Fi Status LED: disabled -> OFF, dropped -> bright RED, connected -> gentle low glow / off
-        if wstate == "disabled":
-            set_led(LED_RED, 0)
-        elif wstate == "dropped":
-            set_led(LED_RED, 255)
-        else:
-            # Connected & healthy: red indicator stays off (or soft blink on drop)
-            set_led(LED_RED, 0)
 
         tick += 1
         time.sleep(0.5)
