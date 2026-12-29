@@ -209,7 +209,7 @@ if [ -f /etc/default/armbian-zram-config ]; then
 fi
 
 # Enable RG DS services + Stage 1 First-Boot Wizard (LightDM enabled automatically at end of Stage 3!)
-systemctl enable NetworkManager.service rgds-touch2mouse.service rgds-gamepad.service rgds-audio-init.service rgds-leds.service rgds-firstboot.service
+systemctl enable NetworkManager.service rgds-touch2mouse.service rgds-gamepad.service rgds-audio-init.service rgds-leds.service rgds-firstboot.service rgds-bootmgr.service
 systemctl disable lightdm.service rgds-pad2key.service systemd-networkd.service systemd-networkd-wait-online.service avahi-daemon.service cups.service rsyslog.service cron.service 2>/dev/null || true
 
 # Clean caches & machine-specific IDs for safe public distribution

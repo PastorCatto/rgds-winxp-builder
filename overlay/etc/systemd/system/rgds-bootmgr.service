@@ -1,0 +1,18 @@
+[Unit]
+Description=RG DS Windows Boot Manager (OS Picker)
+After=systemd-user-sessions.service rgds-touch2mouse.service rgds-gamepad.service
+Before=lightdm.service
+Conflicts=getty@tty1.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/rgds-bootmgr-launcher.sh
+StandardInput=tty
+StandardOutput=journal
+StandardError=journal
+TTYPath=/dev/tty1
+TTYReset=yes
+TTYVHangup=yes
+
+[Install]
+WantedBy=graphical.target
