@@ -37,6 +37,10 @@ done
 SHARED="$USER_HOME/win4wine/.local/shared"
 if [ -d "$SHARED/drive_c" ]; then
     mkdir -p "$SHARED/drive_c/xp/linux-apps/icons" "$SHARED/drive_c/users/Public/Desktop"
+    # This script runs as root: hand the folders to the user first, or linux-apps
+    # cannot put linux-launch.exe there and no Linux shortcut opens.
+    chown -R "$TARGET_USER:$TARGET_USER" \
+        "$SHARED/drive_c/xp/linux-apps" "$SHARED/drive_c/users/Public/Desktop"
     if [ -f "$ICON_ICO" ]; then
         cp -f "$ICON_ICO" "$SHARED/drive_c/xp/rgds-chrome-xp.ico"
         cp -f "$ICON_ICO" "$SHARED/drive_c/xp/linux-apps/icons/chromium.desktop.ico"
