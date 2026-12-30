@@ -84,7 +84,7 @@ def install_power_bridge():
 def configure_win7_registry_and_session():
     """Apply verified RG DS dual-screen, Start Menu, Recycle Bin, and Aero Glass defaults."""
     wine_bin = os.path.join(W4W_DIR, ".local/wine-box64/bin/wine")
-    prefix = os.path.join(W4W_DIR, ".local/shells/win7/prefix")
+    prefix = os.path.join(W4W_DIR, ".local/prefix-win7")
     if os.path.exists(wine_bin) and os.path.isdir(prefix):
         env = os.environ.copy()
         env["WINEPREFIX"] = prefix
@@ -109,11 +109,19 @@ def configure_win7_registry_and_session():
             if os.path.exists(rbin):
                 shutil.rmtree(rbin, ignore_errors=True)
 
-    # Write Win4Wine session config (native Aero Glass + Win7 shell)
+    # Write Win4Wine win7-session.json (native Aero Glass + Win7 shell)
+    session_cfg = {
+        "prefix": prefix,
+        "wine": wine_bin,
+        "shell": "win7",
+        "aero_glass": True,
+        "tear_free": True,
+    }
     for cfg_dir in (os.path.join(USER_HOME, ".config/win4wine"), os.path.join(W4W_DIR, ".local/state")):
         os.makedirs(cfg_dir, exist_ok=True)
-        with open(os.path.join(cfg_dir, "session.json"), "w") as f:
-            json.dump({"shell": "win7", "aero_glass": True, "tear_free": True}, f, indent=2)
+        for fname in ("win7-session.json", "session.json"):
+            with open(os.path.join(cfg_dir, fname), "w") as f:
+                json.dump(session_cfg, f, indent=2)
     subprocess.run(["chown", "-R", f"{DEFAULT_USER}:{DEFAULT_USER}", os.path.join(USER_HOME, ".config")], check=False)
     subprocess.run(["chown", "-R", f"{DEFAULT_USER}:{DEFAULT_USER}", os.path.join(W4W_DIR, ".local/state")], check=False)
 
@@ -245,7 +253,7 @@ def main():
         # Atomic rollback safety: clean up any partial prior Stage 2 run!
         if os.path.exists(INPROG_MARKER):
             push_log("Detected interrupted Stage 2 — rolling back partial prefix cleanly...")
-            for stale in (os.path.join(W4W_DIR, ".local/shells/win7"), os.path.join(W4W_DIR, ".local/assets-win7")):
+            for stale in (os.path.join(W4W_DIR, ".local/prefix-win7"), os.path.join(W4W_DIR, ".local/assets-win7")):
                 if os.path.exists(stale):
                     shutil.rmtree(stale, ignore_errors=True)
         open(INPROG_MARKER, "w").write(str(int(time.time())) + "\n")
@@ -261,29 +269,43 @@ def main():
         os.makedirs(W4W_DIR, exist_ok=True)
         run_logged(["rsync", "-a", "/opt/rgds-xp/win4wine/", f"{W4W_DIR}/"], on_line=push_log)
         run_logged(["chown", "-R", f"{DEFAULT_USER}:{DEFAULT_USER}", W4W_DIR], on_line=push_log)
+        # Ensure Box64-wrapped wine launcher exists
+        wine_wrap = os.path.join(W4W_DIR, ".local/wine-box64/bin/wine")
+        if not os.path.exists(wine_wrap):
+            box64_sh = os.path.join(W4W_DIR, "scripts/box64-wine.sh")
+            if os.path.exists(box64_sh):
+                run_logged(["bash", box64_sh, os.path.join(W4W_DIR, ".local/wine-install"),
+                            os.path.join(W4W_DIR, ".local/wine-box64")], cwd=W4W_DIR, as_user=DEFAULT_USER, on_line=push_log)
         total_pct = 15
 
         # Step 1: Expanding Windows files (0..100%)
         step_idx = 1
         draw_ui()
         w4w = os.path.join(W4W_DIR, ".local/bin/w4w")
-        run_logged([w4w, "extract-win7", iso_path], cwd=W4W_DIR, as_user=DEFAULT_USER, on_line=push_log)
+        assets_dir = os.path.join(W4W_DIR, ".local/assets-win7")
+        prefix_dir = os.path.join(W4W_DIR, ".local/prefix-win7")
+        run_logged([w4w, "extract-win7", iso_path, assets_dir], cwd=W4W_DIR, as_user=DEFAULT_USER, on_line=push_log)
         expand_pct = 100
         total_pct = 70
         # Extract genuine basebrd.dll logos + img0.jpg + oobe/background.bmp so bottom screen shows real logo!
-        run_logged(["python3", "/usr/local/sbin/rgds-extract-win7-setup-assets.py", "--oobe",
-                    os.path.join(W4W_DIR, ".local/assets-win7")], on_line=push_log)
+        run_logged(["python3", "/usr/local/sbin/rgds-extract-win7-setup-assets.py", "--oobe", assets_dir], on_line=push_log)
         draw_ui()
 
         # Step 2: Installing features
         step_idx = 2
         total_pct = 75
         draw_ui()
-        run_logged([w4w, "win7", "stage"], cwd=W4W_DIR, as_user=DEFAULT_USER, on_line=push_log)
-        # Install LightDM sessions & win7-greeter system-wide
-        install_sh = os.path.join(W4W_DIR, "scripts/install-system.sh")
-        if os.path.exists(install_sh):
-            run_logged(["bash", install_sh], cwd=W4W_DIR, on_line=push_log)
+        create_cmd = [w4w, "win7", "create", assets_dir, prefix_dir, "--home", USER_HOME]
+        if os.path.exists(wine_wrap):
+            create_cmd += ["--wine", wine_wrap]
+        run_logged(create_cmd, cwd=W4W_DIR, as_user=DEFAULT_USER, on_line=push_log)
+        # Install LightDM windows7-shell session & win7-greeter system-wide
+        sess_install = os.path.join(W4W_DIR, "session/install.sh")
+        if os.path.exists(sess_install):
+            run_logged(["bash", sess_install, "--win7"], cwd=W4W_DIR, on_line=push_log)
+        greeter_install = os.path.join(W4W_DIR, "greeter/install.sh")
+        if os.path.exists(greeter_install):
+            run_logged(["bash", greeter_install, "--win7"], cwd=W4W_DIR, on_line=push_log)
         install_power_bridge()
         configure_win7_registry_and_session()
         total_pct = 86

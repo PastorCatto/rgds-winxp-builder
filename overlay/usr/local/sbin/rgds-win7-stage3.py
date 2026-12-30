@@ -91,7 +91,7 @@ def apply_oobe_settings(username, hostname, password, swatch_argb, transparent, 
     home_dir = f"/home/{active_user}"
     w4w_dir = os.path.join(home_dir, "win4wine")
     wine_bin = os.path.join(w4w_dir, ".local/wine-box64/bin/wine")
-    prefix = os.path.join(w4w_dir, ".local/shells/win7/prefix")
+    prefix = os.path.join(w4w_dir, ".local/prefix-win7")
     if os.path.exists(wine_bin) and os.path.isdir(prefix):
         env = os.environ.copy()
         env["WINEPREFIX"] = prefix
@@ -106,13 +106,25 @@ def apply_oobe_settings(username, hostname, password, swatch_argb, transparent, 
             subprocess.run(["sudo", "-u", active_user, "-H", wine_bin] + rc_cmd,
                            env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-    # Save display mode & session.json
+    # Save display mode & win7-session.json (pointing to active_user's win4wine prefix!)
     with open(os.path.join(STATE_DIR, "display_mode"), "w") as f:
         f.write(display_mode + "\n")
+    session_cfg = {
+        "prefix": prefix,
+        "wine": wine_bin,
+        "shell": "win7",
+        "aero_glass": True,
+        "tear_free": True,
+    }
     for cfg_dir in (os.path.join(home_dir, ".config/win4wine"), os.path.join(w4w_dir, ".local/state")):
         os.makedirs(cfg_dir, exist_ok=True)
-        with open(os.path.join(cfg_dir, "session.json"), "w") as f:
-            json.dump({"shell": "win7", "aero_glass": True, "tear_free": True}, f, indent=2)
+        for fname in ("win7-session.json", "session.json"):
+            with open(os.path.join(cfg_dir, fname), "w") as f:
+                json.dump(session_cfg, f, indent=2)
+    # Re-run session/install.sh --win7 if username changed so /usr/local/bin/windows7-shell-session points cleanly
+    sess_install = os.path.join(w4w_dir, "session/install.sh")
+    if os.path.exists(sess_install):
+        subprocess.run(["bash", sess_install, "--win7"], cwd=w4w_dir, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     subprocess.run(["chown", "-R", f"{active_user}:{active_user}", home_dir], check=False)
 
     # Mark setup complete and hand off to LightDM (win7-greeter -> Windows 7 Aero Desktop!)
