@@ -114,13 +114,15 @@ def configure_win7_registry_and_session():
             if os.path.exists(rbin):
                 shutil.rmtree(rbin, ignore_errors=True)
 
-    # Write Win4Wine win7-session.json (native Aero Glass + Win7 shell)
+    # Write Win4Wine win7-session.json (native Aero Glass + Win7 shell + ARM64 Box64 readiness_timeout)
     session_cfg = {
         "prefix": prefix,
         "wine": wine_bin,
         "shell": "win7",
+        "locale": "en_US.UTF-8",
         "aero_glass": True,
         "tear_free": True,
+        "readiness_timeout": 120,
     }
     for cfg_dir in (os.path.join(USER_HOME, ".config/win4wine"), os.path.join(W4W_DIR, ".local/state")):
         os.makedirs(cfg_dir, exist_ok=True)

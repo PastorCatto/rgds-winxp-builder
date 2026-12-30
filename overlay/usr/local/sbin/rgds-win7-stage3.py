@@ -150,8 +150,10 @@ def apply_oobe_settings(username, hostname, password, swatch_argb, transparent, 
         "prefix": prefix,
         "wine": wine_bin,
         "shell": "win7",
+        "locale": "en_US.UTF-8",
         "aero_glass": True,
         "tear_free": True,
+        "readiness_timeout": 120,
     }
     for cfg_dir in (os.path.join(home_dir, ".config/win4wine"), os.path.join(w4w_dir, ".local/state")):
         os.makedirs(cfg_dir, exist_ok=True)
