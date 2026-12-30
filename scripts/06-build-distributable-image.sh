@@ -264,6 +264,26 @@ if [ "$(cat /var/lib/rgds-setup/os 2>/dev/null || echo xp)" = "win7" ]; then
             $(pkg-config --cflags --libs xcb xcb-composite xcb-damage xcb-present xcb-render xcb-shape xcb-xfixes) -lm
     fi
     if [ -f "$W4W/session/supervisor.c" ]; then
+        # Hold the Windows 7 Welcome / "Preparing your desktop..." splash 15s after taskbar maps
+        # so wallpaper, desktop icons & Aero Glass finish settling before reveal!
+        python3 - "$W4W/session/supervisor.c" <<'PYEOF'
+import sys
+p = sys.argv[1]
+s = open(p).read()
+needle = """                hide_welcome();
+                if (attempt == 1)
+                    play_logon_sound();"""
+patch = """                {
+                    Due wh[] = { { 15, hide_welcome } };
+                    later(wh, 1);
+                }
+                if (attempt == 1) {
+                    Due ws[] = { { 15, play_logon_sound } };
+                    later(ws, 1);
+                }"""
+if needle in s and "Due wh[]" not in s:
+    open(p, "w").write(s.replace(needle, patch, 1))
+PYEOF
         gcc -O2 -I"$W4W/session" -o "$W4W/.local/bridge/supervisor" \
             "$W4W/session/supervisor.c" "$W4W/session/screen.c" \
             "$W4W/session/dpi.c" "$W4W/session/logoff.c" "$W4W/session/xsettings.c" \
