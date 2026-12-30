@@ -93,10 +93,16 @@ def configure_win7_registry_and_session():
     if os.path.exists(wine_bin) and os.path.isdir(prefix):
         env = os.environ.copy()
         env["WINEPREFIX"] = prefix
-        env["DISPLAY"] = os.environ.get("DISPLAY", ":0")
+        env.pop("DISPLAY", None)
+        env.pop("XAUTHORITY", None)
         reg_cmds = [
             ["reg", "add", r"HKCU\Software\Wine\X11 Driver", "/v", "UseXRandR", "/t", "REG_SZ", "/d", "Y", "/f"],
-            ["reg", "add", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "/v", "Start_MinMFU", "/t", "REG_DWORD", "/d", "6", "/f"],
+            # Compact Start Menu so the floating glass user profile picture fits cleanly on 480px bottom display
+            ["reg", "add", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "/v", "Start_MinMFU", "/t", "REG_DWORD", "/d", "4", "/f"],
+            ["reg", "add", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "/v", "Start_ShowMyGames", "/t", "REG_DWORD", "/d", "0", "/f"],
+            ["reg", "add", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "/v", "Start_ShowMyMusic", "/t", "REG_DWORD", "/d", "0", "/f"],
+            ["reg", "add", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "/v", "Start_ShowPrinters", "/t", "REG_DWORD", "/d", "0", "/f"],
+            ["reg", "add", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "/v", "Start_ShowSetProgramAccessAndDefaults", "/t", "REG_DWORD", "/d", "0", "/f"],
             ["reg", "add", r"HKCU\Software\Microsoft\Windows\DWM", "/v", "Composition", "/t", "REG_DWORD", "/d", "1", "/f"],
             ["reg", "add", r"HKCU\Software\Microsoft\Windows\DWM", "/v", "CompositionPolicy", "/t", "REG_DWORD", "/d", "2", "/f"],
             ["reg", "add", r"HKCU\Software\Microsoft\Windows\DWM", "/v", "ColorizationOpaqueBlend", "/t", "REG_DWORD", "/d", "0", "/f"],
@@ -107,8 +113,13 @@ def configure_win7_registry_and_session():
             ["reg", "add", r"HKCU\Software\Microsoft\Windows\DWM", "/v", "ColorizationBlurBalance", "/t", "REG_DWORD", "/d", "29", "/f"],
         ]
         for rc_cmd in reg_cmds:
-            subprocess.run(["sudo", "-u", DEFAULT_USER, "-H", wine_bin] + rc_cmd,
+            subprocess.run(["sudo", "-u", DEFAULT_USER, "-H", "env", "-u", "DISPLAY", "-u", "XAUTHORITY",
+                            f"WINEPREFIX={prefix}", wine_bin] + rc_cmd,
                            env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        # Ensure default user profile picture exists for Start Menu floating UserPane
+        pic_dir = os.path.join(prefix, "drive_c", "ProgramData", "Microsoft", "User Account Pictures")
+        if os.path.exists(os.path.join(pic_dir, "user.bmp")):
+            shutil.copy2(os.path.join(pic_dir, "user.bmp"), os.path.join(pic_dir, f"{DEFAULT_USER}.bmp"))
         # Remove any stale $RECYCLE.BIN missing user.wine.dacl so Win7 Explorer creates clean ones
         for rbin in (os.path.join(prefix, "drive_c", "$RECYCLE.BIN"), os.path.join(USER_HOME, "$RECYCLE.BIN")):
             if os.path.exists(rbin):

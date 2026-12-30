@@ -132,7 +132,8 @@ def apply_oobe_settings(username, hostname, password, swatch_argb, transparent, 
     if os.path.exists(wine_bin) and os.path.isdir(prefix):
         env = os.environ.copy()
         env["WINEPREFIX"] = prefix
-        env["DISPLAY"] = os.environ.get("DISPLAY", ":0")
+        env.pop("DISPLAY", None)
+        env.pop("XAUTHORITY", None)
         hex_col = f"0x{swatch_argb:08X}"
         opaque_val = "0" if transparent else "1"
         for rc_cmd in (
@@ -140,8 +141,14 @@ def apply_oobe_settings(username, hostname, password, swatch_argb, transparent, 
             ["reg", "add", r"HKCU\Software\Microsoft\Windows\DWM", "/v", "ColorizationAfterglow", "/t", "REG_DWORD", "/d", hex_col, "/f"],
             ["reg", "add", r"HKCU\Software\Microsoft\Windows\DWM", "/v", "ColorizationOpaqueBlend", "/t", "REG_DWORD", "/d", opaque_val, "/f"],
         ):
-            subprocess.run(["sudo", "-u", active_user, "-H", wine_bin] + rc_cmd,
+            subprocess.run(["sudo", "-u", active_user, "-H", "env", "-u", "DISPLAY", "-u", "XAUTHORITY",
+                            f"WINEPREFIX={prefix}", wine_bin] + rc_cmd,
                            env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        # Ensure Start Menu profile picture exists for the chosen username
+        import shutil as _sh
+        pic_dir = os.path.join(prefix, "drive_c", "ProgramData", "Microsoft", "User Account Pictures")
+        if os.path.exists(os.path.join(pic_dir, "user.bmp")):
+            _sh.copy2(os.path.join(pic_dir, "user.bmp"), os.path.join(pic_dir, f"{active_user}.bmp"))
 
     # Save display mode & win7-session.json (pointing to active_user's win4wine prefix!)
     with open(os.path.join(STATE_DIR, "display_mode"), "w") as f:

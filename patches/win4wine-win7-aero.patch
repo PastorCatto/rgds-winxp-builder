@@ -1,24 +1,5 @@
-From e24870f3078a4a7df990ee057d97feb2288e4b0c Mon Sep 17 00:00:00 2001
-From: RG DS WinXP Builder <builder@rgds-winxp.local>
-Date: Tue, 29 Dec 2026 15:09:02 -0700
-Subject: [PATCH] win7: add X11 Aero glass compositing in frames.c and toggle
- in win4wine Settings
-
----
- bridge-wm/frames.c                            |  877 ++++++++-
- docs/windows7.md                              |    4 +-
- session/setup-window.c                        |   84 +-
- session/supervisor.c                          |   30 +-
- w4w/internal/setuptool/aero_test.go           |   49 +
- w4w/internal/setuptool/setuptool.go           |   79 +
- wine/patches/series                           |    1 +
- .../win7-native-aero-composition.patch        | 1659 +++++++++++++++++
- 8 files changed, 2715 insertions(+), 68 deletions(-)
- create mode 100644 w4w/internal/setuptool/aero_test.go
- create mode 100644 wine/patches/win7-shell/win7-native-aero-composition.patch
-
 diff --git a/bridge-wm/frames.c b/bridge-wm/frames.c
-index 59cf539..0d73bda 100644
+index 59cf539..54464de 100644
 --- a/bridge-wm/frames.c
 +++ b/bridge-wm/frames.c
 @@ -1,4 +1,4 @@
@@ -582,7 +563,7 @@ index 59cf539..0d73bda 100644
  static bool hold_server(void)
  {
      struct window *w = top;
-@@ -310,6 +689,317 @@ static bool hold_server(void)
+@@ -310,6 +689,344 @@ static bool hold_server(void)
      return true;
  }
  
@@ -805,8 +786,35 @@ index 59cf539..0d73bda 100644
 +                xcb_rectangle_t gr = {(int16_t)w->sx, (int16_t)w->sy, (uint16_t)sw, (uint16_t)sh};
 +                apply_aero_glass(b->picture, w->region, &gr, true, dark);
 +                xcb_xfixes_set_picture_clip_region(conn, b->picture, w->region, 0, 0);
-+                xcb_render_composite(conn, XCB_RENDER_PICT_OP_OVER, w->picture, XCB_NONE, b->picture,
-+                                     0, 0, 0, 0, (int16_t)w->x, (int16_t)w->y, (uint16_t)fw, (uint16_t)fh);
++                if (w->is_taskbar && fw > 64 && fh <= 96)
++                {
++                    /* Composite taskbar content up to the 14px Show Desktop peek button so its
++                     * opaque GDI fallback fill does not paint a solid grey block over Aero glass. */
++                    int sd_w = 14;
++                    xcb_render_composite(conn, XCB_RENDER_PICT_OP_OVER, w->picture, XCB_NONE, b->picture,
++                                         0, 0, 0, 0, (int16_t)w->x, (int16_t)w->y,
++                                         (uint16_t)(fw - sd_w), (uint16_t)fh);
++                    /* Render authentic translucent Windows 7 Aero Glass Show Desktop peek strip */
++                    int sx = w->x + fw - sd_w, sy = w->y;
++                    xcb_render_color_t sheen = {0x2400, 0x2c00, 0x3400, 0x2400};
++                    xcb_render_color_t dark_l = {0x0000, 0x0000, 0x0000, 0x5800};
++                    xcb_render_color_t glow_l = {0x6000, 0x6800, 0x7000, 0x6800};
++                    xcb_rectangle_t r_body = {(int16_t)(sx + 1), (int16_t)(sy + 1), (uint16_t)(sd_w - 2), (uint16_t)(fh - 2)};
++                    xcb_rectangle_t r_div  = {(int16_t)sx, (int16_t)sy, 1, (uint16_t)fh};
++                    xcb_rectangle_t r_hi[3] = {
++                        {(int16_t)(sx + 1), (int16_t)(sy + 1), 1, (uint16_t)(fh - 2)},
++                        {(int16_t)(sx + 1), (int16_t)(sy + 1), (uint16_t)(sd_w - 2), 1},
++                        {(int16_t)(sx + sd_w - 1), (int16_t)(sy + 1), 1, (uint16_t)(fh - 2)},
++                    };
++                    xcb_render_fill_rectangles(conn, XCB_RENDER_PICT_OP_OVER, b->picture, sheen, 1, &r_body);
++                    xcb_render_fill_rectangles(conn, XCB_RENDER_PICT_OP_OVER, b->picture, dark_l, 1, &r_div);
++                    xcb_render_fill_rectangles(conn, XCB_RENDER_PICT_OP_OVER, b->picture, glow_l, 3, r_hi);
++                }
++                else
++                {
++                    xcb_render_composite(conn, XCB_RENDER_PICT_OP_OVER, w->picture, XCB_NONE, b->picture,
++                                         0, 0, 0, 0, (int16_t)w->x, (int16_t)w->y, (uint16_t)fw, (uint16_t)fh);
++                }
 +            }
 +        }
 +        else if (w->has_margins && w->depth == 32)
@@ -900,7 +908,7 @@ index 59cf539..0d73bda 100644
  /* Draws what changed into a free buffer and shows it. */
  static void show(void)
  {
-@@ -317,37 +1007,36 @@ static void show(void)
+@@ -317,37 +1034,36 @@ static void show(void)
      bool held = hold_server();
      for (int i = 0; i < BUFFERS && !b; i++)
          if (!buffers[i].busy) b = &buffers[i];
@@ -959,7 +967,7 @@ index 59cf539..0d73bda 100644
      xcb_present_pixmap(conn, overlay, b->pixmap, ++serial, XCB_NONE, XCB_NONE, 0, 0, XCB_NONE, XCB_NONE, XCB_NONE,
                         XCB_PRESENT_OPTION_NONE, 0, 0, 0, 0, NULL);
      if (held) xcb_ungrab_server(conn);
-@@ -397,6 +1086,24 @@ static void handle(const xcb_generic_event_t *event)
+@@ -397,6 +1113,24 @@ static void handle(const xcb_generic_event_t *event)
      case XCB_GE_GENERIC:
          if (((const xcb_ge_generic_event_t *)event)->extension == present_opcode) present_event((const void *)event);
          break;
@@ -984,7 +992,7 @@ index 59cf539..0d73bda 100644
      case XCB_CREATE_NOTIFY:
          add(((const xcb_create_notify_event_t *)event)->window);
          break;
-@@ -440,6 +1147,26 @@ static void handle(const xcb_generic_event_t *event)
+@@ -440,6 +1174,26 @@ static void handle(const xcb_generic_event_t *event)
      }
  }
  
@@ -1011,7 +1019,7 @@ index 59cf539..0d73bda 100644
  /* Start ---------------------------------------------------------------------- */
  
  static int unavailable(const char *what)
-@@ -454,8 +1181,15 @@ static const xcb_query_extension_reply_t *extension(xcb_extension_t *id)
+@@ -454,8 +1208,15 @@ static const xcb_query_extension_reply_t *extension(xcb_extension_t *id)
      return r && r->present ? r : NULL;
  }
  
@@ -1028,7 +1036,7 @@ index 59cf539..0d73bda 100644
      int number;
      conn = xcb_connect(NULL, &number);
      if (xcb_connection_has_error(conn)) return unavailable("cannot connect to the X server");
-@@ -480,6 +1214,7 @@ int main(void)
+@@ -480,6 +1241,7 @@ int main(void)
      free(xcb_render_query_version_reply(conn, xcb_render_query_version(conn, 0, 11), NULL));
      formats = xcb_render_query_pict_formats_reply(conn, xcb_render_query_pict_formats(conn), NULL);
      if (!formats || !visual_format(screen->root_visual)) return unavailable("no picture format for the screen");
@@ -1036,7 +1044,7 @@ index 59cf539..0d73bda 100644
  
      /* Only one program can do this. */
      xcb_generic_error_t *error = xcb_request_check(conn, xcb_composite_redirect_subwindows_checked(
-@@ -492,13 +1227,29 @@ int main(void)
+@@ -492,13 +1254,29 @@ int main(void)
      free(o);
      work = new_region();
      clip = new_region();
@@ -1069,7 +1077,7 @@ index 59cf539..0d73bda 100644
      xcb_grab_server(conn);
      xcb_change_window_attributes(conn, screen->root, XCB_CW_EVENT_MASK, &events);
      xcb_query_tree_reply_t *t = xcb_query_tree_reply(conn, xcb_query_tree(conn, screen->root), NULL);
-@@ -508,18 +1259,30 @@ int main(void)
+@@ -508,18 +1286,30 @@ int main(void)
      xcb_ungrab_server(conn);
      xcb_flush(conn);
  
@@ -3156,6 +3164,3 @@ index 0000000..e384259
 + #endif
 + 
 + #endif
--- 
-2.47.3
-
