@@ -208,7 +208,7 @@ for (i = 0; i < num_frames; i++) {{
 
 sw = Window.GetWidth();
 sh = Window.GetHeight();
-# Top 640x480 panel center (or single screen center)
+// Top 640x480 panel center (or single screen center)
 panel_h = (sh >= 640) ? (sh / 2) : sh;
 cx = sw / 2;
 cy = panel_h / 2 - 20;
