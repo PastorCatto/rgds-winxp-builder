@@ -122,11 +122,13 @@ def extract_boot_orb(iso_path):
         boot_wim = os.path.join(td, "boot.wim")
         if not os.path.exists(boot_wim):
             return False
-        # bootres.dll lives at 1/Windows/Boot/Resources/bootres.dll or 2/Windows/Boot/Resources/bootres.dll
+        # bootres.dll lives at 1/Windows/System32/bootres.dll inside sources/boot.wim
         _run_7z(["e", "-y", f"-o{td}", boot_wim,
+                 "1/Windows/System32/bootres.dll",
+                 "2/Windows/System32/bootres.dll",
+                 "Windows/System32/bootres.dll",
                  "1/Windows/Boot/Resources/bootres.dll",
-                 "2/Windows/Boot/Resources/bootres.dll",
-                 "Windows/Boot/Resources/bootres.dll"])
+                 "2/Windows/Boot/Resources/bootres.dll"])
         bootres = os.path.join(td, "bootres.dll")
         if not os.path.exists(bootres):
             return False

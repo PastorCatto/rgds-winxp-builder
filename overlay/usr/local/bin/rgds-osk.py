@@ -250,6 +250,11 @@ def load_libs():
         ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_uint, ctypes.c_uint,
     ]
     x11.XFree.argtypes = [ctypes.c_void_p]
+    x11.XConnectionNumber.argtypes = [ctypes.c_void_p]
+    x11.XConnectionNumber.restype = ctypes.c_int
+    x11.XPending.argtypes = [ctypes.c_void_p]
+    x11.XPending.restype = ctypes.c_int
+    x11.XRaiseWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
     x11.XFlush.argtypes = [ctypes.c_void_p]
     x11.XStringToKeysym.argtypes = [ctypes.c_char_p]
     x11.XStringToKeysym.restype = ctypes.c_ulong
@@ -412,10 +417,24 @@ def run_win7_aero_osk(x11, xtst, d, scr, root, scr_w, scr_h, greeter_mode, start
     x11.XMapRaised(d, win)
     redraw()
 
+    import select as _sel
+    xfd = x11.XConnectionNumber(d)
+    last_raise = time.monotonic()
     ev = XEvent()
     while True:
+        if greeter_mode and x11.XPending(d) == 0:
+            r, _, _ = _sel.select([xfd], [], [], 0.5)
+            now = time.monotonic()
+            if now - last_raise >= 0.5:
+                x11.XMapRaised(d, win)
+                x11.XFlush(d)
+                last_raise = now
+            if not r:
+                continue
         x11.XNextEvent(d, ctypes.byref(ev))
         if ev.type == Expose:
+            if greeter_mode:
+                x11.XMapRaised(d, win)
             redraw()
         elif ev.type == ButtonPress and ev.xbutton.button == 1:
             px, py = ev.xbutton.x, ev.xbutton.y
@@ -719,10 +738,24 @@ def main():
     x11.XMapRaised(d, win)
     redraw()
 
+    import select as _sel
+    xfd = x11.XConnectionNumber(d)
+    last_raise = time.monotonic()
     ev = XEvent()
     while True:
+        if greeter_mode and x11.XPending(d) == 0:
+            r, _, _ = _sel.select([xfd], [], [], 0.5)
+            now = time.monotonic()
+            if now - last_raise >= 0.5:
+                x11.XMapRaised(d, win)
+                x11.XFlush(d)
+                last_raise = now
+            if not r:
+                continue
         x11.XNextEvent(d, ctypes.byref(ev))
         if ev.type == Expose:
+            if greeter_mode:
+                x11.XMapRaised(d, win)
             redraw()
         elif ev.type == ButtonPress and ev.xbutton.button == 1:
             px, py = ev.xbutton.x, ev.xbutton.y
