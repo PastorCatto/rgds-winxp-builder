@@ -365,7 +365,7 @@ def main():
             run_logged(["bash", sess_install, "--win7"], cwd=W4W_DIR, env=inst_env, on_line=push_log)
         greeter_install = os.path.join(W4W_DIR, "greeter/install.sh")
         if os.path.exists(greeter_install):
-            run_logged(["bash", greeter_install, "--win7"], cwd=W4W_DIR, env=inst_env, on_line=push_log)
+            run_logged(["bash", greeter_install, "--win7", assets_dir, "windows7-shell"], cwd=W4W_DIR, env=inst_env, on_line=push_log)
         install_power_bridge()
         configure_win7_registry_and_session()
         total_pct = 88

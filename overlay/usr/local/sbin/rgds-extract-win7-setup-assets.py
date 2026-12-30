@@ -233,8 +233,8 @@ Plymouth.SetRefreshFunction(refresh_callback);
 def extract_oobe_assets(assets_root):
     """Extract genuine basebrd.dll logos (120 white-text, 121 dark-text), img0.jpg, and oobe/background.bmp."""
     os.makedirs(OUT_DIR, exist_ok=True)
-    # Find basebrd.dll
-    for rel in ("Windows/Branding/Basebrd/basebrd.dll", "Windows/Branding/BaseBrd/basebrd.dll"):
+    # Find basebrd.dll (w4w extract-win7 places it at branding/basebrd.dll)
+    for rel in ("branding/basebrd.dll", "Windows/Branding/Basebrd/basebrd.dll", "Windows/Branding/BaseBrd/basebrd.dll"):
         p = os.path.join(assets_root, rel)
         if os.path.exists(p):
             bmps = extract_pe_bitmaps(p, target_ids={120, 121, 122, 123})
@@ -244,6 +244,7 @@ def extract_oobe_assets(assets_root):
             break
     # Copy official Windows 7 Harmony wallpaper & OOBE background
     for rel, dst in (
+        ("web/img0.jpg", "img0.jpg"),
         ("Windows/Web/Wallpaper/Windows/img0.jpg", "img0.jpg"),
         ("Windows/System32/oobe/background.bmp", "oobe_bg.bmp"),
     ):
