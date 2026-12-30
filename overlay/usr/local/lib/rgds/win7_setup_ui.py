@@ -237,12 +237,56 @@ def is_win7_iso(path):
         return False
 
 
+USB_MNT_ROOT = "/run/rgds-usb-iso"
+
+
+def mount_usb_partitions():
+    """Auto-mount any connected USB partitions (/dev/sd*) under /run/rgds-usb-iso/<dev>."""
+    os.makedirs(USB_MNT_ROOT, exist_ok=True)
+    mounted = []
+    # Find currently mounted devices so we don't double-mount
+    already = set()
+    try:
+        out = subprocess.check_output(["findmnt", "-rn", "-o", "SOURCE,TARGET"], stderr=subprocess.DEVNULL).decode()
+        for ln in out.splitlines():
+            parts = ln.split(None, 1)
+            if len(parts) == 2:
+                already.add(parts[0])
+                if parts[1].startswith(USB_MNT_ROOT):
+                    # Unmount stale mount if device disappeared
+                    if not os.path.exists(parts[0]):
+                        subprocess.run(["umount", "-l", parts[1]], stderr=subprocess.DEVNULL)
+                    else:
+                        mounted.append(parts[1])
+    except Exception:
+        pass
+
+    devs = sorted(glob.glob("/dev/sd[a-z][0-9]*") + glob.glob("/dev/sd[a-z]"))
+    for dev in devs:
+        if dev in already:
+            continue
+        # Skip whole disk if it has partitions
+        if len(dev) == 8 and any(d.startswith(dev) and d != dev for d in devs):
+            continue
+        mp = os.path.join(USB_MNT_ROOT, os.path.basename(dev))
+        os.makedirs(mp, exist_ok=True)
+        if subprocess.run(["mountpoint", "-q", mp]).returncode == 0:
+            mounted.append(mp)
+            continue
+        if subprocess.run(["mount", dev, mp], stderr=subprocess.DEVNULL).returncode == 0 or \
+           subprocess.run(["mount", "-o", "ro", dev, mp], stderr=subprocess.DEVNULL).returncode == 0:
+            mounted.append(mp)
+    return mounted
+
+
 def scan_win7_isos():
-    """Scan /boot/rgds-iso/, /boot/, /var/lib/rgds-setup/, and mounted USB/SD volumes for Win7 ISOs."""
-    search_dirs = [
+    """Auto-mount USB drives and scan USB, /boot, /var/lib/rgds-setup, /opt/rgds-xp, /media, /mnt for Win7 ISOs."""
+    usb_mounts = mount_usb_partitions()
+    search_dirs = usb_mounts + [
         "/boot/rgds-iso",
         "/boot",
         "/var/lib/rgds-setup",
+        "/opt/rgds-xp",
         "/media",
         "/mnt",
         "/run/media",

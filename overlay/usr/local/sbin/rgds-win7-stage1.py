@@ -235,7 +235,7 @@ def main():
 
         # Persist ISO path (copy to local storage if it lives on a removable USB mount)
         final_iso = iso
-        if iso.startswith(("/media/", "/mnt/", "/run/media/")):
+        if iso.startswith(("/run/rgds-usb-iso/", "/media/", "/mnt/", "/run/media/")):
             draw_ui("Copying Windows 7 ISO to local staging area...", 75)
             final_iso = os.path.join(STATE_DIR, "win7.iso")
             shutil.copy2(iso, final_iso)
