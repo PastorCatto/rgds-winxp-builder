@@ -255,12 +255,18 @@ def main():
         total_pct = 5
         open(LOG_PATH, "w").write("=== RG DS Windows 7 Stage 2 Log ===\n")
 
-        # Atomic rollback safety: clean up any partial prior Stage 2 run!
+        # Atomic rollback safety: clean up any partial prior Stage 2 run, while keeping completed assets/prefix!
+        assets_dir = os.path.join(W4W_DIR, ".local/assets-win7")
+        prefix_dir = os.path.join(W4W_DIR, ".local/prefix-win7")
+        assets_ready = os.path.exists(os.path.join(assets_dir, "media.json"))
+        prefix_ready = os.path.exists(os.path.join(prefix_dir, "system.reg"))
         if os.path.exists(INPROG_MARKER):
-            push_log("Detected interrupted Stage 2 — rolling back partial prefix cleanly...")
-            for stale in (os.path.join(W4W_DIR, ".local/prefix-win7"), os.path.join(W4W_DIR, ".local/assets-win7")):
-                if os.path.exists(stale):
-                    shutil.rmtree(stale, ignore_errors=True)
+            if not assets_ready and os.path.exists(assets_dir):
+                push_log("Detected interrupted extraction — rolling back partial assets...")
+                shutil.rmtree(assets_dir, ignore_errors=True)
+            if not prefix_ready and os.path.exists(prefix_dir):
+                push_log("Detected interrupted prefix setup — rolling back partial prefix...")
+                shutil.rmtree(prefix_dir, ignore_errors=True)
         open(INPROG_MARKER, "w").write(str(int(time.time())) + "\n")
 
         iso_path = open(os.path.join(STATE_DIR, "iso_path")).read().strip() if os.path.exists(os.path.join(STATE_DIR, "iso_path")) else ""
@@ -283,15 +289,16 @@ def main():
         step_idx = 1
         draw_ui()
         w4w = os.path.join(W4W_DIR, ".local/bin/w4w")
-        assets_dir = os.path.join(W4W_DIR, ".local/assets-win7")
-        prefix_dir = os.path.join(W4W_DIR, ".local/prefix-win7")
         tmp_dir = os.path.join(W4W_DIR, ".local/tmp")
-        os.makedirs(tmp_dir, exist_ok=True)
-        subprocess.run(["chown", f"{DEFAULT_USER}:{DEFAULT_USER}", tmp_dir], check=False)
-        disk_env = os.environ.copy()
-        disk_env["TMPDIR"] = tmp_dir
-        run_logged([w4w, "extract-win7", iso_path, assets_dir], cwd=W4W_DIR, env=disk_env, as_user=DEFAULT_USER, on_line=push_log)
-        shutil.rmtree(tmp_dir, ignore_errors=True)
+        if not assets_ready:
+            os.makedirs(tmp_dir, exist_ok=True)
+            subprocess.run(["chown", f"{DEFAULT_USER}:{DEFAULT_USER}", tmp_dir], check=False)
+            disk_env = os.environ.copy()
+            disk_env["TMPDIR"] = tmp_dir
+            run_logged([w4w, "extract-win7", iso_path, assets_dir], cwd=W4W_DIR, env=disk_env, as_user=DEFAULT_USER, on_line=push_log)
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+        else:
+            push_log("Windows 7 files already extracted — continuing...")
         expand_pct = 100
         total_pct = 62
         # Extract genuine basebrd.dll logos + img0.jpg + oobe/background.bmp so bottom screen shows real logo!
@@ -302,58 +309,63 @@ def main():
         step_idx = 2
         total_pct = 66
         draw_ui()
-        create_script = (
-            "set -euo pipefail; "
-            "cd \"$HOME/win4wine\" && "
-            "rm -rf .local/wine-box64 .local/prefix-win7 .local/tmp && "
-            "mkdir -p .local/tmp && "
-            "scripts/box64-wine.sh .local/wine-install .local/wine-box64 --libs /usr/lib/box64-x86_64-linux-gnu && "
-            "sed -i '2i export MALLOC_ARENA_MAX=2' .local/wine-box64/bin/wine .local/wine-box64/bin/wineserver && "
-            "cp .local/wine-box64/bin/wineserver .local/wine-box64/bin/wineserver.real && "
-            "cat > .local/wine-box64/bin/wineserver << 'WRAP'\n"
-            "#!/usr/bin/env bash\n"
-            "if [ \"${RGDS_CREATE_CLEAN_H:-0}\" != \"1\" ] || [ \"${1:-}\" != \"-w\" ]; then\n"
-            "    exec \"$(dirname \"$0\")/wineserver.real\" \"$@\"\n"
-            "fi\n"
-            "\"$(dirname \"$0\")/wineserver.real\" \"$@\"\n"
-            "rc=$?\n"
-            "if [ -d \"${WINEPREFIX:-}/dosdevices\" ]; then\n"
-            "    rm -f \"${WINEPREFIX}/dosdevices/h::\" \"${WINEPREFIX}/dosdevices/H::\" 2>/dev/null || true\n"
-            "    if [ \"$(readlink \"${WINEPREFIX}/dosdevices/h:\" 2>/dev/null || true)\" != \"$HOME\" ]; then\n"
-            "        rm -f \"${WINEPREFIX}/dosdevices/h:\" \"${WINEPREFIX}/dosdevices/H:\" 2>/dev/null || true\n"
-            "    fi\n"
-            "fi\n"
-            "exit $rc\n"
-            "WRAP\n"
-            "chmod 755 .local/wine-box64/bin/wineserver && "
-            "ok=0; "
-            "for attempt in 1 2 3; do "
-            "  rm -rf \"$HOME/win4wine/.local/prefix-win7\" && "
-            "  if env -u DISPLAY -u XAUTHORITY TMPDIR=\"$HOME/win4wine/.local/tmp\" RGDS_CREATE_CLEAN_H=1 "
-            "     \"$HOME/win4wine/.local/bin/w4w\" win7 create \"$HOME/win4wine/.local/assets-win7\" "
-            "     \"$HOME/win4wine/.local/prefix-win7\" --home \"$HOME\" "
-            "     --wine \"$HOME/win4wine/.local/wine-box64/bin/wine\"; then "
-            "    ok=1; break; "
-            "  fi; "
-            "  echo \"w4w win7 create attempt $attempt failed, retrying cleanly...\"; "
-            "  sleep 2; "
-            "done; "
-            "[ \"$ok\" = \"1\" ] && "
-            "rm -f .local/prefix-win7/dosdevices/h:: .local/prefix-win7/dosdevices/H:: && "
-            "ln -sfn \"$HOME\" .local/prefix-win7/dosdevices/h: && "
-            "mv -f .local/wine-box64/bin/wineserver.real .local/wine-box64/bin/wineserver && "
-            "rm -rf .local/tmp"
-        )
-        run_logged(["su", "-", DEFAULT_USER, "-c", create_script], on_line=push_log)
+        if not prefix_ready:
+            create_script = (
+                "set -euo pipefail; "
+                "cd \"$HOME/win4wine\" && "
+                "rm -rf .local/wine-box64 .local/prefix-win7 .local/tmp && "
+                "mkdir -p .local/tmp && "
+                "scripts/box64-wine.sh .local/wine-install .local/wine-box64 --libs /usr/lib/box64-x86_64-linux-gnu && "
+                "sed -i '2i export MALLOC_ARENA_MAX=2' .local/wine-box64/bin/wine .local/wine-box64/bin/wineserver && "
+                "cp .local/wine-box64/bin/wineserver .local/wine-box64/bin/wineserver.real && "
+                "cat > .local/wine-box64/bin/wineserver << 'WRAP'\n"
+                "#!/usr/bin/env bash\n"
+                "if [ \"${RGDS_CREATE_CLEAN_H:-0}\" != \"1\" ] || [ \"${1:-}\" != \"-w\" ]; then\n"
+                "    exec \"$(dirname \"$0\")/wineserver.real\" \"$@\"\n"
+                "fi\n"
+                "\"$(dirname \"$0\")/wineserver.real\" \"$@\"\n"
+                "rc=$?\n"
+                "if [ -d \"${WINEPREFIX:-}/dosdevices\" ]; then\n"
+                "    rm -f \"${WINEPREFIX}/dosdevices/h::\" \"${WINEPREFIX}/dosdevices/H::\" 2>/dev/null || true\n"
+                "    if [ \"$(readlink \"${WINEPREFIX}/dosdevices/h:\" 2>/dev/null || true)\" != \"$HOME\" ]; then\n"
+                "        rm -f \"${WINEPREFIX}/dosdevices/h:\" \"${WINEPREFIX}/dosdevices/H:\" 2>/dev/null || true\n"
+                "    fi\n"
+                "fi\n"
+                "exit $rc\n"
+                "WRAP\n"
+                "chmod 755 .local/wine-box64/bin/wineserver && "
+                "ok=0; "
+                "for attempt in 1 2 3; do "
+                "  rm -rf \"$HOME/win4wine/.local/prefix-win7\" && "
+                "  if env -u DISPLAY -u XAUTHORITY TMPDIR=\"$HOME/win4wine/.local/tmp\" RGDS_CREATE_CLEAN_H=1 "
+                "     \"$HOME/win4wine/.local/bin/w4w\" win7 create \"$HOME/win4wine/.local/assets-win7\" "
+                "     \"$HOME/win4wine/.local/prefix-win7\" --home \"$HOME\" "
+                "     --wine \"$HOME/win4wine/.local/wine-box64/bin/wine\"; then "
+                "    ok=1; break; "
+                "  fi; "
+                "  echo \"w4w win7 create attempt $attempt failed, retrying cleanly...\"; "
+                "  sleep 2; "
+                "done; "
+                "[ \"$ok\" = \"1\" ] && "
+                "rm -f .local/prefix-win7/dosdevices/h:: .local/prefix-win7/dosdevices/H:: && "
+                "ln -sfn \"$HOME\" .local/prefix-win7/dosdevices/h: && "
+                "mv -f .local/wine-box64/bin/wineserver.real .local/wine-box64/bin/wineserver && "
+                "rm -rf .local/tmp"
+            )
+            run_logged(["su", "-", DEFAULT_USER, "-c", create_script], on_line=push_log)
+        else:
+            push_log("Windows 7 prefix already created — installing session & greeter...")
         total_pct = 80
         draw_ui()
-        # Install LightDM windows7-shell session & win7-greeter system-wide
+        # Install LightDM windows7-shell session & win7-greeter system-wide (always pass HOME for set -u!)
+        inst_env = os.environ.copy()
+        inst_env["HOME"] = USER_HOME
         sess_install = os.path.join(W4W_DIR, "session/install.sh")
         if os.path.exists(sess_install):
-            run_logged(["bash", sess_install, "--win7"], cwd=W4W_DIR, on_line=push_log)
+            run_logged(["bash", sess_install, "--win7"], cwd=W4W_DIR, env=inst_env, on_line=push_log)
         greeter_install = os.path.join(W4W_DIR, "greeter/install.sh")
         if os.path.exists(greeter_install):
-            run_logged(["bash", greeter_install, "--win7"], cwd=W4W_DIR, on_line=push_log)
+            run_logged(["bash", greeter_install, "--win7"], cwd=W4W_DIR, env=inst_env, on_line=push_log)
         install_power_bridge()
         configure_win7_registry_and_session()
         total_pct = 88

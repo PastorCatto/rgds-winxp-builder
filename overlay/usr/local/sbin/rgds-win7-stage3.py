@@ -124,7 +124,9 @@ def apply_oobe_settings(username, hostname, password, swatch_argb, transparent, 
     # Re-run session/install.sh --win7 if username changed so /usr/local/bin/windows7-shell-session points cleanly
     sess_install = os.path.join(w4w_dir, "session/install.sh")
     if os.path.exists(sess_install):
-        subprocess.run(["bash", sess_install, "--win7"], cwd=w4w_dir, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        inst_env = os.environ.copy()
+        inst_env["HOME"] = home_dir
+        subprocess.run(["bash", sess_install, "--win7"], cwd=w4w_dir, env=inst_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     subprocess.run(["chown", "-R", f"{active_user}:{active_user}", home_dir], check=False)
 
     # Mark setup complete and hand off to LightDM (win7-greeter -> Windows 7 Aero Desktop!)
