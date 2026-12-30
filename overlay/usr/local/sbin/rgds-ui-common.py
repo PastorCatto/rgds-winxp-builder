@@ -169,7 +169,9 @@ class DualScreenWindow:
         buf = ctypes.create_string_buffer(bgra, len(bgra))
         ximg = self.x11.XCreateImage(
             self.d, self.vis, self.depth, ZPixmap, 0,
-            ctypes.cast(buf, ctypes.c_void_p), 640, 960, 32, 640 * 4,
+            # addressof, not cast: cast ties buf into a reference cycle, so each frame
+            # stays in memory until the garbage collector runs.
+            ctypes.c_void_p(ctypes.addressof(buf)), 640, 960, 32, 640 * 4,
         )
         if ximg:
             self.x11.XPutImage(self.d, self.win, self.gc, ximg, 0, 0, 0, 0, 640, 960)

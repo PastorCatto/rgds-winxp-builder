@@ -371,7 +371,7 @@ def run_win7_aero_osk(x11, xtst, d, scr, root, scr_w, scr_h, greeter_mode, start
         a = Image.new("L", rgb.size, 255)
         bgra = Image.merge("RGBA", (b, g, r, a)).tobytes()
         buf = ctypes.create_string_buffer(bgra, len(bgra))
-        ximg = x11.XCreateImage(d, visual, depth, 2, 0, ctypes.cast(buf, ctypes.c_void_p), win_w, win_h, 32, 0)
+        ximg = x11.XCreateImage(d, visual, depth, 2, 0, ctypes.c_void_p(ctypes.addressof(buf)), win_w, win_h, 32, 0)
         if ximg:
             x11.XPutImage(d, win, gc, ximg, 0, 0, 0, 0, win_w, win_h)
             x11.XFree(ximg)
