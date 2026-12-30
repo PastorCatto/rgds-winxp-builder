@@ -273,17 +273,13 @@ def main():
         push_log("Staging Win4Wine + native 32-bit ARGB Aero Wine 11.0...")
         os.makedirs(W4W_DIR, exist_ok=True)
         run_logged(["rsync", "-a", "/opt/rgds-xp/win4wine/", f"{W4W_DIR}/"], on_line=push_log)
-        run_logged(["chown", "-R", f"{DEFAULT_USER}:{DEFAULT_USER}", W4W_DIR], on_line=push_log)
-        # Ensure Box64-wrapped wine launcher exists
-        wine_wrap = os.path.join(W4W_DIR, ".local/wine-box64/bin/wine")
-        if not os.path.exists(wine_wrap):
-            box64_sh = os.path.join(W4W_DIR, "scripts/box64-wine.sh")
-            if os.path.exists(box64_sh):
-                run_logged(["bash", box64_sh, os.path.join(W4W_DIR, ".local/wine-install"),
-                            os.path.join(W4W_DIR, ".local/wine-box64")], cwd=W4W_DIR, as_user=DEFAULT_USER, on_line=push_log)
+        # Copy /etc/skel (.box64rc, retroarch, etc.) BEFORE running Box64/Wine!
+        if os.path.isdir("/etc/skel"):
+            run_logged(["rsync", "-a", "/etc/skel/", f"{USER_HOME}/"], on_line=push_log)
+        run_logged(["chown", "-R", f"{DEFAULT_USER}:{DEFAULT_USER}", USER_HOME], on_line=push_log)
         total_pct = 15
 
-        # Step 1: Expanding Windows files (0..100%)
+        # Step 1: Expanding Windows files (0..100%) using on-disk TMPDIR (never /tmp tmpfs!)
         step_idx = 1
         draw_ui()
         w4w = os.path.join(W4W_DIR, ".local/bin/w4w")
@@ -297,22 +293,60 @@ def main():
         run_logged([w4w, "extract-win7", iso_path, assets_dir], cwd=W4W_DIR, env=disk_env, as_user=DEFAULT_USER, on_line=push_log)
         shutil.rmtree(tmp_dir, ignore_errors=True)
         expand_pct = 100
-        total_pct = 70
+        total_pct = 62
         # Extract genuine basebrd.dll logos + img0.jpg + oobe/background.bmp so bottom screen shows real logo!
         run_logged(["python3", "/usr/local/sbin/rgds-extract-win7-setup-assets.py", "--oobe", assets_dir], on_line=push_log)
         draw_ui()
 
-        # Step 2: Installing features
+        # Step 2: Installing features — battle-tested headless Box64+Wine prefix creation (ported from XP Stage 2!)
         step_idx = 2
-        total_pct = 75
+        total_pct = 66
         draw_ui()
-        os.makedirs(tmp_dir, exist_ok=True)
-        subprocess.run(["chown", f"{DEFAULT_USER}:{DEFAULT_USER}", tmp_dir], check=False)
-        create_cmd = [w4w, "win7", "create", assets_dir, prefix_dir, "--home", USER_HOME]
-        if os.path.exists(wine_wrap):
-            create_cmd += ["--wine", wine_wrap]
-        run_logged(create_cmd, cwd=W4W_DIR, env=disk_env, as_user=DEFAULT_USER, on_line=push_log)
-        shutil.rmtree(tmp_dir, ignore_errors=True)
+        create_script = (
+            "set -euo pipefail; "
+            "cd \"$HOME/win4wine\" && "
+            "rm -rf .local/wine-box64 .local/prefix-win7 .local/tmp && "
+            "mkdir -p .local/tmp && "
+            "scripts/box64-wine.sh .local/wine-install .local/wine-box64 --libs /usr/lib/box64-x86_64-linux-gnu && "
+            "sed -i '2i export MALLOC_ARENA_MAX=2' .local/wine-box64/bin/wine .local/wine-box64/bin/wineserver && "
+            "cp .local/wine-box64/bin/wineserver .local/wine-box64/bin/wineserver.real && "
+            "cat > .local/wine-box64/bin/wineserver << 'WRAP'\n"
+            "#!/usr/bin/env bash\n"
+            "if [ \"${RGDS_CREATE_CLEAN_H:-0}\" != \"1\" ] || [ \"${1:-}\" != \"-w\" ]; then\n"
+            "    exec \"$(dirname \"$0\")/wineserver.real\" \"$@\"\n"
+            "fi\n"
+            "\"$(dirname \"$0\")/wineserver.real\" \"$@\"\n"
+            "rc=$?\n"
+            "if [ -d \"${WINEPREFIX:-}/dosdevices\" ]; then\n"
+            "    rm -f \"${WINEPREFIX}/dosdevices/h::\" \"${WINEPREFIX}/dosdevices/H::\" 2>/dev/null || true\n"
+            "    if [ \"$(readlink \"${WINEPREFIX}/dosdevices/h:\" 2>/dev/null || true)\" != \"$HOME\" ]; then\n"
+            "        rm -f \"${WINEPREFIX}/dosdevices/h:\" \"${WINEPREFIX}/dosdevices/H:\" 2>/dev/null || true\n"
+            "    fi\n"
+            "fi\n"
+            "exit $rc\n"
+            "WRAP\n"
+            "chmod 755 .local/wine-box64/bin/wineserver && "
+            "ok=0; "
+            "for attempt in 1 2 3; do "
+            "  rm -rf \"$HOME/win4wine/.local/prefix-win7\" && "
+            "  if env -u DISPLAY -u XAUTHORITY TMPDIR=\"$HOME/win4wine/.local/tmp\" RGDS_CREATE_CLEAN_H=1 "
+            "     \"$HOME/win4wine/.local/bin/w4w\" win7 create \"$HOME/win4wine/.local/assets-win7\" "
+            "     \"$HOME/win4wine/.local/prefix-win7\" --home \"$HOME\" "
+            "     --wine \"$HOME/win4wine/.local/wine-box64/bin/wine\"; then "
+            "    ok=1; break; "
+            "  fi; "
+            "  echo \"w4w win7 create attempt $attempt failed, retrying cleanly...\"; "
+            "  sleep 2; "
+            "done; "
+            "[ \"$ok\" = \"1\" ] && "
+            "rm -f .local/prefix-win7/dosdevices/h:: .local/prefix-win7/dosdevices/H:: && "
+            "ln -sfn \"$HOME\" .local/prefix-win7/dosdevices/h: && "
+            "mv -f .local/wine-box64/bin/wineserver.real .local/wine-box64/bin/wineserver && "
+            "rm -rf .local/tmp"
+        )
+        run_logged(["su", "-", DEFAULT_USER, "-c", create_script], on_line=push_log)
+        total_pct = 80
+        draw_ui()
         # Install LightDM windows7-shell session & win7-greeter system-wide
         sess_install = os.path.join(W4W_DIR, "session/install.sh")
         if os.path.exists(sess_install):
@@ -322,7 +356,7 @@ def main():
             run_logged(["bash", greeter_install, "--win7"], cwd=W4W_DIR, on_line=push_log)
         install_power_bridge()
         configure_win7_registry_and_session()
-        total_pct = 86
+        total_pct = 88
 
         # Step 3: Installing updates
         step_idx = 3
