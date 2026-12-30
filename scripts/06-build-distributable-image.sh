@@ -265,7 +265,9 @@ if [ "$(cat /var/lib/rgds-setup/os 2>/dev/null || echo xp)" = "win7" ]; then
     if [ -f "$W4W/session/supervisor.c" ]; then
         gcc -O2 -I"$W4W/session" -o "$W4W/.local/bridge/supervisor" \
             "$W4W/session/supervisor.c" "$W4W/session/screen.c" \
-            $(pkg-config --cflags --libs xcb xcb-randr glib-2.0)
+            "$W4W/session/dpi.c" "$W4W/session/logoff.c" "$W4W/session/xsettings.c" \
+            "$W4W/session/shells.c" "$W4W/session/prefix-update.c" "$W4W/session/w4w.c" \
+            $(pkg-config --cflags --libs xcb xcb-randr glib-2.0) -lm
     fi
     apt-get purge -y gcc libc6-dev pkg-config "libxcb*-dev" libglib2.0-dev || true
     apt-get autoremove -y || true
