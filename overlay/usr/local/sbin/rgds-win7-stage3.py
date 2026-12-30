@@ -75,6 +75,32 @@ def apply_oobe_settings(username, hostname, password, swatch_argb, transparent, 
     elif subprocess.run(["id", clean_user], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
         active_user = clean_user
 
+    # Update any hardcoded /home/rgds paths in wine-box64 wrappers, prefix JSON, and H: symlink!
+    if active_user != "rgds":
+        new_home = f"/home/{active_user}"
+        w4w_local = os.path.join(new_home, "win4wine", ".local")
+        for pattern in (
+            os.path.join(w4w_local, "prefix-win7", "*.json"),
+            os.path.join(w4w_local, "wine-box64", "bin", "*"),
+        ):
+            import glob
+            for fp in glob.glob(pattern):
+                if os.path.isfile(fp):
+                    try:
+                        txt = open(fp, "r", errors="ignore").read()
+                        if "/home/rgds" in txt:
+                            open(fp, "w").write(txt.replace("/home/rgds", new_home))
+                    except Exception:
+                        pass
+        h_link = os.path.join(w4w_local, "prefix-win7", "dosdevices", "h:")
+        if os.path.lexists(h_link):
+            try:
+                os.unlink(h_link)
+            except OSError:
+                pass
+        if os.path.isdir(os.path.dirname(h_link)):
+            os.symlink(new_home, h_link)
+
     if password:
         subprocess.run(["chpasswd"], input=f"{active_user}:{password}\n", text=True, check=False)
 
