@@ -255,7 +255,7 @@ def main():
 
         elif page == 1:
             d.text((ix0 + 24, iy0 + 80), "Set a password for your account", font=get_font(16, False), fill=(0, 51, 153, 255))
-            d.text((ix0 + 24, iy0 + 104), "Leave blank to keep default login password (rgds).", font=get_font(11, False), fill=(92, 102, 114, 255))
+            d.text((ix0 + 24, iy0 + 104), "Leave blank to keep default login password (meow).", font=get_font(11, False), fill=(92, 102, 114, 255))
             d.text((ix0 + 24, iy0 + 132), "Type a password (recommended):", font=get_font(12, False), fill=(36, 44, 54, 255))
             draw_input(d, (ix0 + 24, iy0 + 154, ix0 + 360, iy0 + 184), fields["pass"], focused=(active_field == "pass"), masked=True)
             d.text((ix0 + 24, iy0 + 200), "Retype your password:", font=get_font(12, False), fill=(36, 44, 54, 255))

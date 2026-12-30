@@ -58,7 +58,7 @@ def ensure_default_user():
     rc = subprocess.run(["id", DEFAULT_USER], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
     if rc != 0:
         subprocess.run(["useradd", "-m", "-s", "/bin/bash", "-G", "sudo,audio,video,input,plugdev,netdev,render", DEFAULT_USER], check=True)
-        subprocess.run(["chpasswd"], input=f"{DEFAULT_USER}:rgds\n", text=True, check=True)
+        subprocess.run(["chpasswd"], input=f"{DEFAULT_USER}:meow\n", text=True, check=True)
 
 
 def install_power_bridge():

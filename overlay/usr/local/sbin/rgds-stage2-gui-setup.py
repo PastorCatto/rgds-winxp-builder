@@ -245,7 +245,7 @@ def main():
                      "-G", "sudo,netdev,audio,video,input,plugdev,render", SETUP_USER],
                     check=True,
                 )
-                subprocess.run(["chpasswd"], input=f"{SETUP_USER}:rgds\n", text=True, check=True)
+                subprocess.run(["chpasswd"], input=f"{SETUP_USER}:meow\n", text=True, check=True)
             with open(sudoers_tmp, "w") as f:
                 f.write(f"{SETUP_USER} ALL=(ALL) NOPASSWD: ALL\n")
             os.chmod(sudoers_tmp, 0o440)
