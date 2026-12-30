@@ -1,0 +1,335 @@
+#!/usr/bin/env python3
+"""
+Anbernic RG DS — Windows 7 Stage 2: Installing Windows
+Top screen (640x480): Authentic 5-step Windows 7 checklist + green Aero progress bar.
+Bottom screen (640x480): Genuine Windows 7 Setup artwork + basebrd.dll logo + Show details toggle.
+
+Includes automatic Windows-XP/7-style rollback & retry safety if interrupted or failed.
+"""
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from PIL import Image, ImageDraw
+
+sys.path.insert(0, "/usr/local/sbin")
+sys.path.insert(0, "/usr/local/lib/rgds")
+
+from win7_setup_ui import (
+    STATE_DIR, Win7DualWindow, get_font, load_cover_bg, draw_win7_logo, draw_setup_dialog,
+    draw_win7_button, draw_aero_progress, draw_green_check, draw_blue_arrow, in_rect,
+)
+
+LOG_PATH = os.path.join(STATE_DIR, "stage2.log")
+INPROG_MARKER = os.path.join(STATE_DIR, "stage2.in_progress")
+DEFAULT_USER = "rgds"
+USER_HOME = f"/home/{DEFAULT_USER}"
+W4W_DIR = f"{USER_HOME}/win4wine"
+
+
+def run_logged(cmd, env=None, cwd=None, on_line=None, as_user=None):
+    full_cmd = ["sudo", "-u", as_user, "-H"] + cmd if as_user else cmd
+    with open(LOG_PATH, "a") as lf:
+        lf.write(f"\n$ {' '.join(full_cmd)}\n")
+        lf.flush()
+        proc = subprocess.Popen(
+            full_cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, bufsize=1, env=env, cwd=cwd,
+        )
+        for line in proc.stdout:
+            lf.write(line)
+            lf.flush()
+            if on_line:
+                on_line(line.rstrip())
+        rc = proc.wait()
+        if rc != 0:
+            raise RuntimeError(f"Command failed (exit {rc}): {' '.join(cmd[:4])}")
+
+
+def ensure_default_user():
+    rc = subprocess.run(["id", DEFAULT_USER], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+    if rc != 0:
+        subprocess.run(["useradd", "-m", "-s", "/bin/bash", "-G", "sudo,audio,video,input,plugdev,netdev,render", DEFAULT_USER], check=True)
+        subprocess.run(["chpasswd"], input=f"{DEFAULT_USER}:rgds\n", text=True, check=True)
+
+
+def install_power_bridge():
+    """Ensure RK817 live battery & charger bridge (/usr/local/lib/librgds-power.so) is installed."""
+    so_path = "/usr/local/lib/librgds-power.so"
+    src_path = "/usr/local/src/librgds-power.c"
+    if not os.path.exists(so_path) and os.path.exists(src_path) and shutil.which("gcc"):
+        subprocess.run(["gcc", "-shared", "-fPIC", "-O2", "-o", so_path, src_path, "-ldl"], check=True)
+    with open("/etc/rgds-mains-type", "w") as f:
+        f.write("Mains\n")
+    # Inject LD_PRELOAD into wine-box64 wrapper cleanly
+    wine_wrap = os.path.join(W4W_DIR, ".local/wine-box64/bin/wine")
+    if os.path.exists(wine_wrap) and os.path.exists(so_path):
+        txt = open(wine_wrap).read()
+        if "librgds-power.so" not in txt:
+            lines = txt.splitlines()
+            out = []
+            injected = False
+            for ln in lines:
+                out.append(ln)
+                if not injected and ln.startswith("#!"):
+                    out.append('export LD_PRELOAD="/usr/local/lib/librgds-power.so${LD_PRELOAD:+:$LD_PRELOAD}"')
+                    injected = True
+            open(wine_wrap, "w").write("\n".join(out) + "\n")
+            os.chmod(wine_wrap, 0o755)
+
+
+def configure_win7_registry_and_session():
+    """Apply verified RG DS dual-screen, Start Menu, Recycle Bin, and Aero Glass defaults."""
+    wine_bin = os.path.join(W4W_DIR, ".local/wine-box64/bin/wine")
+    prefix = os.path.join(W4W_DIR, ".local/shells/win7/prefix")
+    if os.path.exists(wine_bin) and os.path.isdir(prefix):
+        env = os.environ.copy()
+        env["WINEPREFIX"] = prefix
+        env["DISPLAY"] = os.environ.get("DISPLAY", ":0")
+        reg_cmds = [
+            ["reg", "add", r"HKCU\Software\Wine\X11 Driver", "/v", "UseXRandR", "/t", "REG_SZ", "/d", "Y", "/f"],
+            ["reg", "add", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "/v", "Start_MinMFU", "/t", "REG_DWORD", "/d", "6", "/f"],
+            ["reg", "add", r"HKCU\Software\Microsoft\Windows\DWM", "/v", "Composition", "/t", "REG_DWORD", "/d", "1", "/f"],
+            ["reg", "add", r"HKCU\Software\Microsoft\Windows\DWM", "/v", "CompositionPolicy", "/t", "REG_DWORD", "/d", "2", "/f"],
+            ["reg", "add", r"HKCU\Software\Microsoft\Windows\DWM", "/v", "ColorizationOpaqueBlend", "/t", "REG_DWORD", "/d", "0", "/f"],
+            ["reg", "add", r"HKCU\Software\Microsoft\Windows\DWM", "/v", "ColorizationColor", "/t", "REG_DWORD", "/d", "0x6B74B8FC", "/f"],
+            ["reg", "add", r"HKCU\Software\Microsoft\Windows\DWM", "/v", "ColorizationAfterglow", "/t", "REG_DWORD", "/d", "0x6B74B8FC", "/f"],
+            ["reg", "add", r"HKCU\Software\Microsoft\Windows\DWM", "/v", "ColorizationColorBalance", "/t", "REG_DWORD", "/d", "42", "/f"],
+            ["reg", "add", r"HKCU\Software\Microsoft\Windows\DWM", "/v", "ColorizationAfterglowBalance", "/t", "REG_DWORD", "/d", "43", "/f"],
+            ["reg", "add", r"HKCU\Software\Microsoft\Windows\DWM", "/v", "ColorizationBlurBalance", "/t", "REG_DWORD", "/d", "29", "/f"],
+        ]
+        for rc_cmd in reg_cmds:
+            subprocess.run(["sudo", "-u", DEFAULT_USER, "-H", wine_bin] + rc_cmd,
+                           env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        # Remove any stale $RECYCLE.BIN missing user.wine.dacl so Win7 Explorer creates clean ones
+        for rbin in (os.path.join(prefix, "drive_c", "$RECYCLE.BIN"), os.path.join(USER_HOME, "$RECYCLE.BIN")):
+            if os.path.exists(rbin):
+                shutil.rmtree(rbin, ignore_errors=True)
+
+    # Write Win4Wine session config (native Aero Glass + Win7 shell)
+    for cfg_dir in (os.path.join(USER_HOME, ".config/win4wine"), os.path.join(W4W_DIR, ".local/state")):
+        os.makedirs(cfg_dir, exist_ok=True)
+        with open(os.path.join(cfg_dir, "session.json"), "w") as f:
+            json.dump({"shell": "win7", "aero_glass": True, "tear_free": True}, f, indent=2)
+    subprocess.run(["chown", "-R", f"{DEFAULT_USER}:{DEFAULT_USER}", os.path.join(USER_HOME, ".config")], check=False)
+    subprocess.run(["chown", "-R", f"{DEFAULT_USER}:{DEFAULT_USER}", os.path.join(W4W_DIR, ".local/state")], check=False)
+
+    # Configure LightDM for win7-greeter + windows7-shell
+    os.makedirs("/etc/lightdm/lightdm.conf.d", exist_ok=True)
+    with open("/etc/lightdm/lightdm.conf.d/50-rgds-win7.conf", "w") as f:
+        f.write(
+            "[Seat:*]\n"
+            "greeter-session=win7-greeter\n"
+            "user-session=windows7-shell\n"
+            "display-setup-script=/usr/local/sbin/rgds-configure-displays.sh\n"
+        )
+
+
+def main():
+    os.makedirs(STATE_DIR, exist_ok=True)
+    win = Win7DualWindow("Install Windows")
+
+    steps = [
+        "Copying Windows files",
+        "Expanding Windows files",
+        "Installing features",
+        "Installing updates",
+        "Completing installation",
+    ]
+    step_idx = 0
+    expand_pct = 0
+    total_pct = 4
+    show_details = False
+    log_tail = ["Starting Windows 7 installation..."]
+    error_msg = None
+
+    details_btn = (256, 480 + 412, 384, 480 + 446)
+    retry_btn = (462, 370, 594, 400)
+
+    def draw_ui():
+        canvas = Image.new("RGBA", (640, 960), (0, 0, 0, 255))
+        top = load_cover_bg(640, 480)
+        ix0, iy0, ix1, iy1 = draw_setup_dialog(top, title="Install Windows", active_step=2)
+        d = ImageDraw.Draw(top)
+
+        d.text((ix0 + 22, iy0 + 16), "Installing Windows...", font=get_font(18, False), fill=(0, 51, 153, 255))
+        d.text((ix0 + 22, iy0 + 44), "That's all the information we need right now. Your computer will restart",
+               font=get_font(12, False), fill=(48, 56, 66, 255))
+        d.text((ix0 + 22, iy0 + 61), "several times during installation.",
+               font=get_font(12, False), fill=(48, 56, 66, 255))
+
+        yy = iy0 + 98
+        for i, label in enumerate(steps):
+            if i == 1 and step_idx == 1:
+                disp = f"{label} ({expand_pct}%)"
+            elif i == 1 and step_idx > 1:
+                disp = f"{label} (100%)"
+            else:
+                disp = label
+
+            if i < step_idx:
+                draw_green_check(top, ix0 + 36, yy + 2)
+                d.text((ix0 + 62, yy), disp, font=get_font(13, False), fill=(36, 44, 54, 255))
+            elif i == step_idx and not error_msg:
+                draw_blue_arrow(top, ix0 + 36, yy + 2)
+                d.text((ix0 + 62, yy), disp, font=get_font(13, True), fill=(12, 20, 30, 255))
+            else:
+                d.text((ix0 + 62, yy), disp, font=get_font(13, False), fill=(142, 148, 156, 255))
+            yy += 34
+
+        if error_msg:
+            d.text((ix0 + 22, iy1 - 66), f"Installation interrupted: {error_msg[:62]}",
+                   font=get_font(11, True), fill=(185, 36, 32, 255))
+            draw_win7_button(top, retry_btn, "Retry Stage 2", primary=True)
+
+        draw_aero_progress(top, (ix0 + 22, iy1 - 36, ix1 - 22, iy1 - 18), total_pct)
+
+        # Bottom screen: official Setup background + real basebrd.dll white logo + Show details
+        bot = load_cover_bg(640, 480)
+        if show_details:
+            ov = Image.new("RGBA", (640, 480), (0, 0, 0, 0))
+            ImageDraw.Draw(ov).rounded_rectangle([24, 24, 616, 396], radius=8, fill=(8, 22, 42, 210), outline=(140, 190, 235, 180), width=1)
+            bot = Image.alpha_composite(bot, ov)
+            bd = ImageDraw.Draw(bot)
+            ty = 38
+            for ln in log_tail[-18:]:
+                bd.text((38, ty), ln[:76], font=get_font(11, False), fill=(220, 238, 252, 255))
+                ty += 19
+        else:
+            draw_win7_logo(bot, 320, 235, dark_text=False, max_w=290, max_h=58)
+
+        bd = ImageDraw.Draw(bot)
+        dx0, dy0, dx1, dy1 = details_btn[0], details_btn[1] - 480, details_btn[2], details_btn[3] - 480
+        bd.rounded_rectangle([dx0, dy0, dx1, dy1], radius=4, fill=(14, 52, 96, 195), outline=(210, 232, 250, 220), width=1)
+        lbl = "Hide details" if show_details else "Show details"
+        bb = bd.textbbox((0, 0), lbl, font=get_font(12, False))
+        bd.text((dx0 + (dx1 - dx0 - (bb[2] - bb[0])) // 2, dy0 + 9), lbl, font=get_font(12, False), fill=(245, 250, 255, 255))
+
+        canvas.paste(top, (0, 0))
+        canvas.paste(bot, (0, 480))
+        win.blit(canvas)
+
+    def poll_details():
+        nonlocal show_details
+        ev = win.poll_event(0.0)
+        if ev and ev[0] == "click" and in_rect(ev[1], ev[2], details_btn):
+            show_details = not show_details
+            draw_ui()
+
+    def push_log(ln):
+        nonlocal expand_pct, total_pct
+        if ln:
+            log_tail.append(ln)
+            if len(log_tail) > 40:
+                del log_tail[:-40]
+            m = re.search(r"(\d{1,3})%", ln)
+            if m and step_idx == 1:
+                p = min(100, int(m.group(1)))
+                if p > expand_pct:
+                    expand_pct = p
+                    total_pct = 15 + int(p * 0.55)
+        poll_details()
+        draw_ui()
+
+    def run_install():
+        nonlocal step_idx, expand_pct, total_pct, error_msg
+        error_msg = None
+        step_idx = 0
+        expand_pct = 0
+        total_pct = 5
+        open(LOG_PATH, "w").write("=== RG DS Windows 7 Stage 2 Log ===\n")
+
+        # Atomic rollback safety: clean up any partial prior Stage 2 run!
+        if os.path.exists(INPROG_MARKER):
+            push_log("Detected interrupted Stage 2 — rolling back partial prefix cleanly...")
+            for stale in (os.path.join(W4W_DIR, ".local/shells/win7"), os.path.join(W4W_DIR, ".local/assets-win7")):
+                if os.path.exists(stale):
+                    shutil.rmtree(stale, ignore_errors=True)
+        open(INPROG_MARKER, "w").write(str(int(time.time())) + "\n")
+
+        iso_path = open(os.path.join(STATE_DIR, "iso_path")).read().strip() if os.path.exists(os.path.join(STATE_DIR, "iso_path")) else ""
+        if not iso_path or not os.path.exists(iso_path):
+            raise RuntimeError("Windows 7 ISO path missing or inaccessible.")
+
+        # Step 0: Copying Windows files
+        draw_ui()
+        ensure_default_user()
+        push_log("Staging Win4Wine + native 32-bit ARGB Aero Wine 11.0...")
+        os.makedirs(W4W_DIR, exist_ok=True)
+        run_logged(["rsync", "-a", "/opt/rgds-xp/win4wine/", f"{W4W_DIR}/"], on_line=push_log)
+        run_logged(["chown", "-R", f"{DEFAULT_USER}:{DEFAULT_USER}", W4W_DIR], on_line=push_log)
+        total_pct = 15
+
+        # Step 1: Expanding Windows files (0..100%)
+        step_idx = 1
+        draw_ui()
+        w4w = os.path.join(W4W_DIR, ".local/bin/w4w")
+        run_logged([w4w, "extract-win7", iso_path], cwd=W4W_DIR, as_user=DEFAULT_USER, on_line=push_log)
+        expand_pct = 100
+        total_pct = 70
+        # Extract genuine basebrd.dll logos + img0.jpg + oobe/background.bmp so bottom screen shows real logo!
+        run_logged(["python3", "/usr/local/sbin/rgds-extract-win7-setup-assets.py", "--oobe",
+                    os.path.join(W4W_DIR, ".local/assets-win7")], on_line=push_log)
+        draw_ui()
+
+        # Step 2: Installing features
+        step_idx = 2
+        total_pct = 75
+        draw_ui()
+        run_logged([w4w, "win7", "stage"], cwd=W4W_DIR, as_user=DEFAULT_USER, on_line=push_log)
+        # Install LightDM sessions & win7-greeter system-wide
+        install_sh = os.path.join(W4W_DIR, "scripts/install-system.sh")
+        if os.path.exists(install_sh):
+            run_logged(["bash", install_sh], cwd=W4W_DIR, on_line=push_log)
+        install_power_bridge()
+        configure_win7_registry_and_session()
+        total_pct = 86
+
+        # Step 3: Installing updates
+        step_idx = 3
+        draw_ui()
+        if os.path.exists("/usr/local/sbin/rgds-setup-desktop-browser.sh"):
+            run_logged(["/usr/local/sbin/rgds-setup-desktop-browser.sh", DEFAULT_USER], on_line=push_log)
+        subprocess.run(["amixer", "sset", "Master", "50%", "unmute"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        total_pct = 94
+
+        # Step 4: Completing installation
+        step_idx = 4
+        draw_ui()
+        if os.path.exists(INPROG_MARKER):
+            os.unlink(INPROG_MARKER)
+        with open(os.path.join(STATE_DIR, "state"), "w") as f:
+            f.write("stage3\n")
+        total_pct = 100
+        draw_ui()
+        subprocess.run(["sync"])
+        time.sleep(1.2)
+        subprocess.run(["systemctl", "reboot"])
+        sys.exit(0)
+
+    while True:
+        try:
+            run_install()
+        except Exception as e:
+            error_msg = str(e)
+            log_tail.append(f"ERROR: {error_msg}")
+            draw_ui()
+            while True:
+                ev = win.poll_event(0.1)
+                if not ev:
+                    continue
+                if ev[0] == "click":
+                    if in_rect(ev[1], ev[2], details_btn):
+                        show_details = not show_details
+                        draw_ui()
+                    elif in_rect(ev[1], ev[2], retry_btn):
+                        break
+                elif ev[0] == "key" and ev[1] == "Return":
+                    break
+
+
+if __name__ == "__main__":
+    main()

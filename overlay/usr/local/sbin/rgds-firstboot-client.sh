@@ -17,6 +17,17 @@ done
 /usr/local/bin/rgds-map-touch.sh 2>/dev/null || true
 xset s off -dpms s noblank 2>/dev/null || true
 
+OS_MODE="$(cat /var/lib/rgds-setup/os 2>/dev/null || echo xp)"
+
+if [ "$OS_MODE" = "win7" ]; then
+    case "$STATE" in
+        stage1) exec python3 /usr/local/sbin/rgds-win7-stage1.py ;;
+        stage2) exec python3 /usr/local/sbin/rgds-win7-stage2.py ;;
+        stage3) exec python3 /usr/local/sbin/rgds-win7-stage3.py ;;
+        *)      exit 0 ;;
+    esac
+fi
+
 case "$STATE" in
     stage1) exec python3 /usr/local/sbin/rgds-stage1-setup.py ;;
     stage2) exec python3 /usr/local/sbin/rgds-stage2-gui-setup.py ;;

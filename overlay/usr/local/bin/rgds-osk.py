@@ -240,6 +240,16 @@ def load_libs():
     x11.XMapRaised.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
     x11.XStoreName.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_char_p]
     x11.XNextEvent.argtypes = [ctypes.c_void_p, ctypes.POINTER(XEvent)]
+    x11.XCreateImage.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint, ctypes.c_int, ctypes.c_int,
+        ctypes.c_void_p, ctypes.c_uint, ctypes.c_uint, ctypes.c_int, ctypes.c_int,
+    ]
+    x11.XCreateImage.restype = ctypes.c_void_p
+    x11.XPutImage.argtypes = [
+        ctypes.c_void_p, ctypes.c_ulong, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_uint, ctypes.c_uint,
+    ]
+    x11.XFree.argtypes = [ctypes.c_void_p]
     x11.XFlush.argtypes = [ctypes.c_void_p]
     x11.XStringToKeysym.argtypes = [ctypes.c_char_p]
     x11.XStringToKeysym.restype = ctypes.c_ulong
@@ -277,12 +287,188 @@ def kill_existing():
     return False
 
 
+def detect_theme(argv):
+    for i, a in enumerate(argv[1:]):
+        if a == "--theme" and i + 2 < len(argv):
+            t = argv[i + 2].strip().lower()
+            if t in ("win7", "xp"):
+                return t
+        elif a.startswith("--theme="):
+            t = a.split("=", 1)[1].strip().lower()
+            if t in ("win7", "xp"):
+                return t
+    # Auto-detect Windows 7 mode
+    try:
+        for p in ("/var/lib/rgds-setup/os", "/var/lib/rgds-bootmgr/target"):
+            if os.path.exists(p) and "win7" in open(p).read().strip().lower():
+                return "win7"
+        import json
+        for sp in (
+            os.path.expanduser("~/.config/win4wine/session.json"),
+            os.path.expanduser("~/win4wine/.local/state/session.json"),
+            "/etc/lightdm/lightdm.conf.d/50-rgds-win7.conf",
+        ):
+            if os.path.exists(sp):
+                txt = open(sp, errors="ignore").read().lower()
+                if "win7" in txt:
+                    return "win7"
+    except Exception:
+        pass
+    return "xp"
+
+
+def run_win7_aero_osk(x11, xtst, d, scr, root, scr_w, scr_h, greeter_mode, start_top):
+    """Run the 2/3-height (640x320) Windows 7 Aero Glass On-Screen Keyboard (osk.exe)."""
+    if "/usr/local/lib/rgds" not in sys.path:
+        sys.path.insert(0, "/usr/local/lib/rgds")
+    from win7_osk_render import AeroOSKRenderer
+
+    win_w = scr_w if scr_w >= 320 else 640
+    # 2/3 height of a 480px bottom display = 320px
+    panel_h = (scr_h // 2) if scr_h >= 640 else scr_h
+    win_h = max(240, int(round(panel_h * 2 / 3)))
+    on_top = start_top and not greeter_mode
+    win_x = 0
+    win_y = 0 if on_top else (scr_h - win_h)
+
+    attrs = XSetWindowAttributes()
+    attrs.override_redirect = 1
+    attrs.background_pixel = 0x164E8A
+    attrs.event_mask = ExposureMask | ButtonPressMask | ButtonReleaseMask
+
+    depth = x11.XDefaultDepth(d, scr)
+    visual = x11.XDefaultVisual(d, scr)
+    win = x11.XCreateWindow(
+        d, root, win_x, win_y, win_w, win_h, 0,
+        depth, 1, visual,
+        CWOverrideRedirect | CWBackPixel | CWEventMask, ctypes.byref(attrs),
+    )
+    x11.XStoreName(d, win, b"rgds-osk")
+    gc = x11.XCreateGC(d, win, 0, None)
+
+    renderer = AeroOSKRenderer(width=win_w, height=win_h, greeter_mode=greeter_mode, oobe_mode=False)
+
+    shift_on = False
+    caps_on = False
+    ctrl_on = False
+    alt_on = False
+    pressed_key = None
+
+    def in_rect(px, py, rect):
+        rx, ry, rw, rh = rect
+        return rx <= px < rx + rw and ry <= py < ry + rh
+
+    def blit(pil_rgba):
+        rgb = pil_rgba.convert("RGB")
+        # Convert RGB -> BGRA (little-endian X11 24/32bpp ZPixmap)
+        r, g, b = rgb.split()
+        from PIL import Image
+        a = Image.new("L", rgb.size, 255)
+        bgra = Image.merge("RGBA", (b, g, r, a)).tobytes()
+        buf = ctypes.create_string_buffer(bgra, len(bgra))
+        ximg = x11.XCreateImage(d, visual, depth, 2, 0, ctypes.cast(buf, ctypes.c_void_p), win_w, win_h, 32, 0)
+        if ximg:
+            x11.XPutImage(d, win, gc, ximg, 0, 0, 0, 0, win_w, win_h)
+            x11.XFree(ximg)
+        x11.XFlush(d)
+
+    def redraw():
+        img = renderer.render(
+            shift_on=shift_on, caps_on=caps_on,
+            ctrl_on=ctrl_on, alt_on=alt_on,
+            pressed_key=pressed_key,
+        )
+        blit(img)
+
+    def keycode(ksym_name):
+        ks = x11.XStringToKeysym(ksym_name.encode("ascii"))
+        return x11.XKeysymToKeycode(d, ks) if ks else 0
+
+    def send_key(ksym_name):
+        nonlocal shift_on, ctrl_on, alt_on
+        kc = keycode(ksym_name)
+        if not kc:
+            return
+        mods = []
+        if shift_on:
+            mods.append(keycode("Shift_L"))
+        if ctrl_on:
+            mods.append(keycode("Control_L"))
+        if alt_on:
+            mods.append(keycode("Alt_L"))
+        for m in mods:
+            if m:
+                xtst.XTestFakeKeyEvent(d, m, 1, 0)
+        xtst.XTestFakeKeyEvent(d, kc, 1, 0)
+        xtst.XTestFakeKeyEvent(d, kc, 0, 0)
+        for m in reversed(mods):
+            if m:
+                xtst.XTestFakeKeyEvent(d, m, 0, 0)
+        x11.XFlush(d)
+        shift_on = False
+        ctrl_on = False
+        alt_on = False
+
+    x11.XMapRaised(d, win)
+    redraw()
+
+    ev = XEvent()
+    while True:
+        x11.XNextEvent(d, ctypes.byref(ev))
+        if ev.type == Expose:
+            redraw()
+        elif ev.type == ButtonPress and ev.xbutton.button == 1:
+            px, py = ev.xbutton.x, ev.xbutton.y
+            if not greeter_mode:
+                if in_rect(px, py, renderer.close_rect):
+                    try:
+                        os.unlink(pid_file_path())
+                    except OSError:
+                        pass
+                    sys.exit(0)
+                if in_rect(px, py, renderer.min_rect):
+                    on_top = not on_top
+                    win_y = 0 if on_top else (scr_h - win_h)
+                    x11.XMoveWindow(d, win, win_x, win_y)
+                    x11.XMapRaised(d, win)
+                    redraw()
+                    continue
+            k = renderer.hit_key(px, py)
+            if k:
+                pressed_key = k
+                ks = k["ksym"]
+                if ks == "__options__":
+                    # Flip top/bottom screen on Options tap in desktop mode
+                    if not greeter_mode:
+                        on_top = not on_top
+                        win_y = 0 if on_top else (scr_h - win_h)
+                        x11.XMoveWindow(d, win, win_x, win_y)
+                        x11.XMapRaised(d, win)
+                elif ks == "Shift_L":
+                    shift_on = not shift_on
+                elif ks == "Caps_Lock":
+                    caps_on = not caps_on
+                    send_key("Caps_Lock")
+                elif ks == "Control_L":
+                    ctrl_on = not ctrl_on
+                elif ks == "Alt_L":
+                    alt_on = not alt_on
+                else:
+                    send_key(ks)
+                redraw()
+        elif ev.type == ButtonRelease and ev.xbutton.button == 1:
+            if pressed_key is not None:
+                pressed_key = None
+                redraw()
+
+
 def main():
     args = set(sys.argv[1:])
     greeter_mode = "--greeter" in args
     toggle_mode = "--toggle" in args
     start_top = "--top" in args
     show_trackpad = ("--pad" in args) and not greeter_mode
+    theme = detect_theme(sys.argv)
 
     if not greeter_mode:
         killed = kill_existing()
@@ -317,6 +503,14 @@ def main():
     root = x11.XRootWindow(d, scr)
     scr_w = x11.XDisplayWidth(d, scr)
     scr_h = x11.XDisplayHeight(d, scr)
+
+    if theme == "win7" and not show_trackpad:
+        try:
+            run_win7_aero_osk(x11, xtst, d, scr, root, scr_w, scr_h, greeter_mode, start_top)
+            return
+        except Exception:
+            pass
+
     win_w = scr_w if scr_w >= 320 else WIN_W
     win_h = (scr_h // 2) if scr_h >= 640 else (scr_h if scr_h >= 240 else WIN_H)
     on_top = start_top and not greeter_mode

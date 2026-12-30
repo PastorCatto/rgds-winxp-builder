@@ -1,22 +1,24 @@
-From 8cbfb506f9bd388648d346eed338266fa2d8c0d8 Mon Sep 17 00:00:00 2001
+From e24870f3078a4a7df990ee057d97feb2288e4b0c Mon Sep 17 00:00:00 2001
 From: RG DS WinXP Builder <builder@rgds-winxp.local>
 Date: Tue, 29 Dec 2026 15:09:02 -0700
 Subject: [PATCH] win7: add X11 Aero glass compositing in frames.c and toggle
  in win4wine Settings
 
 ---
- bridge-wm/frames.c                  | 676 +++++++++++++++++++++++++---
- bridge-wm/wm.c                      |  31 +-
- docs/windows7.md                    |   4 +-
- session/setup-window.c              |  27 +-
- session/supervisor.c                |  30 +-
- w4w/internal/setuptool/aero_test.go |  49 ++
- w4w/internal/setuptool/setuptool.go |  32 ++
- 7 files changed, 780 insertions(+), 69 deletions(-)
+ bridge-wm/frames.c                            |  877 ++++++++-
+ docs/windows7.md                              |    4 +-
+ session/setup-window.c                        |   84 +-
+ session/supervisor.c                          |   30 +-
+ w4w/internal/setuptool/aero_test.go           |   49 +
+ w4w/internal/setuptool/setuptool.go           |   79 +
+ wine/patches/series                           |    1 +
+ .../win7-native-aero-composition.patch        | 1659 +++++++++++++++++
+ 8 files changed, 2715 insertions(+), 68 deletions(-)
  create mode 100644 w4w/internal/setuptool/aero_test.go
+ create mode 100644 wine/patches/win7-shell/win7-native-aero-composition.patch
 
 diff --git a/bridge-wm/frames.c b/bridge-wm/frames.c
-index 59cf539..1342bc1 100644
+index 59cf539..0d73bda 100644
 --- a/bridge-wm/frames.c
 +++ b/bridge-wm/frames.c
 @@ -1,4 +1,4 @@
@@ -25,7 +27,7 @@ index 59cf539..1342bc1 100644
   *
   * Without this X draws straight into the picture that the monitor is showing,
   * so the edges of a moving window are out of line between two parts of the
-@@ -6,21 +6,34 @@
+@@ -6,21 +6,36 @@
   * them together in a picture of its own and has the Present extension show it
   * when the monitor starts a new one.
   *
@@ -37,23 +39,25 @@ index 59cf539..1342bc1 100644
 + * manager (_NET_WM_CM_Sn), so that applications draw as without it.
   *
 - *   frames
-+ * With --aero --ipc DIR [--prefix DIR] (win7-session.json "aero_glass"), it
-+ * reads glass regions from DIR/aero.tsv (written by bridge-wm/wm.c) and live
-+ * DWM colorization from DIR/../ or PREFIX/user.reg, drawing GPU-accelerated
-+ * XRender frosted-glass blur, tint, screen-space diagonal specular sheen,
-+ * crisp glass bevels, soft drop shadows, and 32-bit ARGB Start Orb blending.
++ * With --aero [--prefix DIR] (win7-session.json "aero_glass"), it reads each
++ * window's DWM glass region published by Wine's dwmapi/winex11/uxtheme
++ * (_WIN4WINE_DWM_BLUR and _WIN4WINE_DWM_MARGINS) and live DWM colorization
++ * (_WIN4WINE_DWM_COLOR on root or PREFIX/user.reg), applies GPU-accelerated
++ * XRender frosted-glass blur, colorization tint, diagonal glass reflection, and
++ * soft drop shadows behind those exact glass regions, and composites the
++ * window's native 32-bit ARGB pixels directly with OP_OVER (and non-glass
++ * opaque client interiors with OP_SRC).
   *
 - * The supervisor runs it (session.json "tear_free"). It ends with status 3
 - * when something the X server has to offer is missing, or another program
 - * already keeps the windows' pictures.
-+ *   frames [--aero --ipc DIR [--prefix DIR]]
++ *   frames [--aero [--ipc DIR] [--prefix DIR]]
 + *
 + * The supervisor runs it (session.json "tear_free" / "aero_glass"). It ends
 + * with status 3 when something the X server has to offer is missing, or
 + * another program already keeps the windows' pictures.
   */
 +#define _GNU_SOURCE
-+#include <ctype.h>
 +#include <errno.h>
 +#include <limits.h>
 +#include <poll.h>
@@ -67,80 +71,89 @@ index 59cf539..1342bc1 100644
  #include <xcb/xcb.h>
  #include <xcb/composite.h>
  #include <xcb/damage.h>
-@@ -31,12 +44,24 @@
- 
- #define UNAVAILABLE 3
- #define BUFFERS 3
-+#define MAX_AERO 256
-+
-+enum aero_kind { AERO_NONE = 0, AERO_FRAME, AERO_GLASS };
-+
-+struct aero_entry
-+{
-+    xcb_window_t id;
-+    enum aero_kind kind;
-+    int active;
-+    int bl, br, bt, bb;
-+};
- 
- struct window
- {
+@@ -37,12 +52,27 @@ struct window
      xcb_window_t id;
      struct window *below;           /* the list goes from the top to the bottom */
      int x, y, width, height, border;
++    int sx, sy, sw, sh;             /* screen-space bounding box of shaped region */
 +    uint8_t depth;
      xcb_visualid_t visual;
      bool mapped, damaged;
      xcb_damage_damage_t damage;
-@@ -66,6 +91,29 @@ static uint32_t serial;
+     xcb_pixmap_t pixmap;
+     xcb_render_picture_t picture;
+     xcb_xfixes_region_t region;     /* its shape, on the screen */
++    /* Native Wine DWM glass properties (read from X11 window properties) */
++    bool is_layered;
++    bool is_desktop;
++    bool is_progman;                /* the wallpaper window itself (WorkerW holds icons) */
++    bool is_taskbar;
++    bool is_startmenu;
++    bool is_tasklist;               /* TaskListOverlayWnd / TaskListThumbnailWnd */
++    bool is_cabinet;                /* CabinetWClass (Explorer / Control Panel) */
++    int blur_enable;                /* 0=off, 1=full window, 2=rect */
++    int blur_l, blur_t, blur_r, blur_b;
++    bool has_margins;
++    int nc_l, nc_r, nc_t, nc_b;
++    int ext_l, ext_r, ext_t, ext_b;
+ };
+ 
+ struct buffer
+@@ -66,6 +96,39 @@ static uint32_t serial;
  static bool waiting;                /* a picture is on its way to the monitor */
  static bool dirty;                  /* something changed since the last one */
  
 +/* Aero glass state (active only with --aero) */
 +static bool aero_mode;
-+static const char *ipc_dir;
 +static const char *prefix_dir;
 +static int inotify_fd = -1;
-+static int ipc_watch = -1;
 +static int prefix_watch = -1;
-+static struct aero_entry aero_list[MAX_AERO];
-+static int aero_count;
++static xcb_window_t active_window = XCB_NONE;
 +
-+/* Live Windows 7 DWM colorization (defaults to classic Aero Sky #74B8FC) */
++static xcb_atom_t atom_dwm_blur = XCB_NONE;
++static xcb_atom_t atom_dwm_margins = XCB_NONE;
++static xcb_atom_t atom_dwm_color = XCB_NONE;
++static xcb_atom_t atom_layered = XCB_NONE;
++static xcb_atom_t atom_class = XCB_NONE;
++static xcb_atom_t atom_net_active = XCB_NONE;
++
++/* Live Windows 7 DWM colorization (defaults to Windows 7 Aero Sky #74B8FC) */
 +static uint8_t dwm_r = 0x74, dwm_g = 0xB8, dwm_b = 0xFC;
-+static int dwm_balance = 8;
++static int dwm_balance = 45;
 +static int dwm_opaque = 0;
 +
 +/* GPU-accelerated XRender Aero scratch surfaces */
 +static xcb_render_pictformat_t fmt_argb32 = XCB_NONE;
-+static xcb_render_pictformat_t fmt_a8 = XCB_NONE;
 +static xcb_pixmap_t blur_half_pm, blur_qtr_pm, blur_ping_pm, sheen_pm;
 +static xcb_render_picture_t blur_half_pic, blur_qtr_pic, blur_ping_pic, sheen_pic;
-+static xcb_render_picture_t mask_active, mask_inactive, mask_glass, mask_opaque;
-+static int blur_w, blur_h;
++
++static xcb_atom_t intern_atom(const char *name)
++{
++    xcb_intern_atom_reply_t *r =
++        xcb_intern_atom_reply(conn, xcb_intern_atom(conn, 0, (uint16_t)strlen(name), name), NULL);
++    xcb_atom_t a = r ? r->atom : XCB_NONE;
++    free(r);
++    return a;
++}
 +
  static xcb_render_pictformat_t visual_format(xcb_visualid_t visual)
  {
      xcb_render_pictscreen_iterator_t s = xcb_render_query_pict_formats_screens_iterator(formats);
-@@ -82,6 +130,26 @@ static xcb_render_pictformat_t visual_format(xcb_visualid_t visual)
+@@ -82,6 +145,22 @@ static xcb_render_pictformat_t visual_format(xcb_visualid_t visual)
      return XCB_NONE;
  }
  
-+static xcb_render_pictformat_t find_standard_format(int depth, bool alpha_only)
++static xcb_render_pictformat_t find_argb32_format(void)
 +{
 +    xcb_render_pictforminfo_iterator_t it = xcb_render_query_pict_formats_formats_iterator(formats);
 +    for (; it.rem; xcb_render_pictforminfo_next(&it))
 +    {
 +        const xcb_render_pictforminfo_t *f = it.data;
-+        if (f->type != XCB_RENDER_PICT_TYPE_DIRECT || f->depth != depth) continue;
-+        if (alpha_only)
-+        {
-+            if (f->direct.alpha_mask == 0xff && f->direct.red_mask == 0) return f->id;
-+        }
-+        else if (f->direct.alpha_mask == 0xff && f->direct.red_mask == 0xff &&
-+                 f->direct.green_mask == 0xff && f->direct.blue_mask == 0xff &&
-+                 f->direct.alpha_shift == 24 && f->direct.red_shift == 16 &&
-+                 f->direct.green_shift == 8 && f->direct.blue_shift == 0)
++        if (f->type == XCB_RENDER_PICT_TYPE_DIRECT && f->depth == 32 &&
++            f->direct.alpha_mask == 0xff && f->direct.red_mask == 0xff &&
++            f->direct.green_mask == 0xff && f->direct.blue_mask == 0xff &&
++            f->direct.alpha_shift == 24 && f->direct.red_shift == 16 &&
++            f->direct.green_shift == 8 && f->direct.blue_shift == 0)
 +            return f->id;
 +    }
 +    return XCB_NONE;
@@ -149,7 +162,7 @@ index 59cf539..1342bc1 100644
  static xcb_xfixes_region_t new_region(void)
  {
      xcb_xfixes_region_t region = xcb_generate_id(conn);
-@@ -99,11 +167,220 @@ static void changed(xcb_xfixes_region_t region)
+@@ -99,11 +178,277 @@ static void changed(xcb_xfixes_region_t region)
  
  static void everything_changed(void)
  {
@@ -159,46 +172,43 @@ index 59cf539..1342bc1 100644
      changed(work);
  }
  
-+/* Aero metadata & DWM colorization ------------------------------------------- */
++/* X11 DWM property reading --------------------------------------------------- */
 +
-+static const struct aero_entry *find_aero(xcb_window_t id)
++static void reload_active_window(void)
 +{
-+    for (int i = 0; i < aero_count; i++)
-+        if (aero_list[i].id == id) return &aero_list[i];
-+    return NULL;
-+}
-+
-+static void reload_aero_tsv(void)
-+{
-+    if (!ipc_dir) return;
-+    char path[PATH_MAX];
-+    snprintf(path, sizeof(path), "%s/aero.tsv", ipc_dir);
-+    FILE *f = fopen(path, "r");
-+    if (!f) return;
-+    int n = 0;
-+    char line[256];
-+    while (n < MAX_AERO && fgets(line, sizeof(line), f))
++    if (!atom_net_active) return;
++    xcb_get_property_reply_t *r = xcb_get_property_reply(
++        conn, xcb_get_property(conn, 0, screen->root, atom_net_active, XCB_ATOM_WINDOW, 0, 1), NULL);
++    xcb_window_t next = XCB_NONE;
++    if (r && r->format == 32 && xcb_get_property_value_length(r) >= 4)
++        next = *(const xcb_window_t *)xcb_get_property_value(r);
++    free(r);
++    if (next != active_window)
 +    {
-+        unsigned long xid = 0;
-+        char kind_s[16] = {0};
-+        int act = 0, bl = 0, br = 0, bt = 0, bb = 0;
-+        if (sscanf(line, "%lx\t%15s\t%d\t%d\t%d\t%d\t%d", &xid, kind_s, &act, &bl, &br, &bt, &bb) == 7)
-+        {
-+            enum aero_kind k = AERO_NONE;
-+            if (!strcmp(kind_s, "frame")) k = AERO_FRAME;
-+            else if (!strcmp(kind_s, "glass")) k = AERO_GLASS;
-+            if (k != AERO_NONE)
-+            {
-+                aero_list[n++] = (struct aero_entry){(xcb_window_t)xid, k, act, bl, br, bt, bb};
-+            }
-+        }
++        active_window = next;
++        everything_changed();
 +    }
-+    fclose(f);
-+    aero_count = n;
-+    everything_changed();
 +}
 +
-+static void reload_dwm_color(void)
++static void reload_root_dwm_color(void)
++{
++    if (!atom_dwm_color) return;
++    xcb_get_property_reply_t *r = xcb_get_property_reply(
++        conn, xcb_get_property(conn, 0, screen->root, atom_dwm_color, XCB_ATOM_CARDINAL, 0, 3), NULL);
++    if (r && r->format == 32 && xcb_get_property_value_length(r) >= 12)
++    {
++        const uint32_t *v = (const uint32_t *)xcb_get_property_value(r);
++        dwm_r = (uint8_t)((v[0] >> 16) & 0xff);
++        dwm_g = (uint8_t)((v[0] >> 8) & 0xff);
++        dwm_b = (uint8_t)(v[0] & 0xff);
++        dwm_balance = (int)(v[1] > 100 ? 100 : v[1]);
++        dwm_opaque = v[2] ? 1 : 0;
++        everything_changed();
++    }
++    free(r);
++}
++
++static void reload_dwm_color_from_reg(void)
 +{
 +    if (!prefix_dir) return;
 +    char path[PATH_MAX];
@@ -231,13 +241,73 @@ index 59cf539..1342bc1 100644
 +    everything_changed();
 +}
 +
-+static xcb_render_picture_t make_solid_alpha(uint16_t a)
++static void read_window_props(struct window *w)
 +{
-+    xcb_render_picture_t p = xcb_generate_id(conn);
-+    xcb_render_color_t c = {0, 0, 0, a};
-+    xcb_render_create_solid_fill(conn, p, c);
-+    return p;
++    if (!aero_mode) return;
++    xcb_get_property_cookie_t c_blur = xcb_get_property(conn, 0, w->id, atom_dwm_blur, XCB_ATOM_CARDINAL, 0, 5);
++    xcb_get_property_cookie_t c_marg = xcb_get_property(conn, 0, w->id, atom_dwm_margins, XCB_ATOM_CARDINAL, 0, 8);
++    xcb_get_property_cookie_t c_lay  = xcb_get_property(conn, 0, w->id, atom_layered, XCB_ATOM_CARDINAL, 0, 1);
++    xcb_get_property_cookie_t c_cls  = xcb_get_property(conn, 0, w->id, atom_class, XCB_ATOM_STRING, 0, 64);
++
++    xcb_get_property_reply_t *r_blur = xcb_get_property_reply(conn, c_blur, NULL);
++    xcb_get_property_reply_t *r_marg = xcb_get_property_reply(conn, c_marg, NULL);
++    xcb_get_property_reply_t *r_lay  = xcb_get_property_reply(conn, c_lay, NULL);
++    xcb_get_property_reply_t *r_cls  = xcb_get_property_reply(conn, c_cls, NULL);
++
++    w->blur_enable = 0;
++    w->blur_l = w->blur_t = w->blur_r = w->blur_b = 0;
++    if (r_blur && r_blur->format == 32 && xcb_get_property_value_length(r_blur) >= 20)
++    {
++        const int32_t *v = (const int32_t *)xcb_get_property_value(r_blur);
++        w->blur_enable = v[0];
++        w->blur_l = v[1];
++        w->blur_t = v[2];
++        w->blur_r = v[3];
++        w->blur_b = v[4];
++    }
++
++    w->has_margins = false;
++    w->nc_l = w->nc_r = w->nc_t = w->nc_b = 0;
++    w->ext_l = w->ext_r = w->ext_t = w->ext_b = 0;
++    if (r_marg && r_marg->format == 32 && xcb_get_property_value_length(r_marg) >= 32)
++    {
++        const int32_t *v = (const int32_t *)xcb_get_property_value(r_marg);
++        w->nc_l = v[0]; w->nc_r = v[1]; w->nc_t = v[2]; w->nc_b = v[3];
++        w->ext_l = v[4]; w->ext_r = v[5]; w->ext_t = v[6]; w->ext_b = v[7];
++        w->has_margins = (w->nc_l > 0 || w->nc_r > 0 || w->nc_t > 0 || w->nc_b > 0 ||
++                          w->ext_l != 0 || w->ext_r != 0 || w->ext_t != 0 || w->ext_b != 0);
++    }
++
++    w->is_layered = (r_lay && r_lay->format == 32 && xcb_get_property_value_length(r_lay) >= 4 &&
++                     *(const uint32_t *)xcb_get_property_value(r_lay) != 0);
++
++    w->is_desktop = w->is_taskbar = w->is_startmenu = w->is_progman = w->is_tasklist = w->is_cabinet = false;
++    if (r_cls && r_cls->format == 8)
++    {
++        int len = xcb_get_property_value_length(r_cls);
++        char cls[128];
++        if (len > (int)sizeof(cls) - 1) len = (int)sizeof(cls) - 1;
++        memcpy(cls, xcb_get_property_value(r_cls), (size_t)len);
++        cls[len] = 0;
++        if (!strcmp(cls, "Progman") || !strcmp(cls, "WorkerW"))
++        {
++            w->is_desktop = true;
++            w->is_progman = !strcmp(cls, "Progman");
++        }
++        else if (!strcmp(cls, "Shell_TrayWnd")) w->is_taskbar = true;
++        else if (!strcmp(cls, "DV2ControlHost")) w->is_startmenu = true;
++        else if (!strcmp(cls, "TaskListOverlayWnd") || !strcmp(cls, "TaskListThumbnailWnd"))
++            w->is_tasklist = true;
++        else if (!strcmp(cls, "CabinetWClass")) w->is_cabinet = true;
++    }
++
++    free(r_blur);
++    free(r_marg);
++    free(r_lay);
++    free(r_cls);
 +}
++
++/* Aero GPU scratch resources ------------------------------------------------- */
 +
 +static void free_aero_resources(void)
 +{
@@ -268,7 +338,23 @@ index 59cf539..1342bc1 100644
 +    xcb_render_set_picture_transform(conn, pic, m);
 +}
 +
-+/* Pre-render subtle screen-space Windows 7 Aero diagonal specular reflection bands. */
++static void upload_argb32(xcb_pixmap_t pm, int w, int h, const uint32_t *px)
++{
++    xcb_gcontext_t gc = xcb_generate_id(conn);
++    xcb_create_gc(conn, gc, pm, 0, NULL);
++    int strip = 32;
++    for (int y = 0; y < h; y += strip)
++    {
++        int rows = (y + strip <= h) ? strip : (h - y);
++        xcb_put_image(conn, XCB_IMAGE_FORMAT_Z_PIXMAP, pm, gc,
++                      (uint16_t)w, (uint16_t)rows, 0, (int16_t)y, 0, 32,
++                      (uint32_t)((size_t)w * (size_t)rows * 4),
++                      (const uint8_t *)(px + (size_t)y * (size_t)w));
++    }
++    xcb_free_gc(conn, gc);
++}
++
++/* Pre-render wide, soft screen-space Windows 7 Aero diagonal glass reflections. */
 +static void build_sheen(void)
 +{
 +    if (!fmt_argb32 || width <= 0 || height <= 0) return;
@@ -279,49 +365,42 @@ index 59cf539..1342bc1 100644
 +
 +    uint32_t *px = calloc((size_t)width * (size_t)height, sizeof(uint32_t));
 +    if (!px) return;
++    int span = (width > 640 ? width : 640) * 115 / 100;
 +    for (int y = 0; y < height; y++)
 +    {
 +        for (int x = 0; x < width; x++)
 +        {
-+            /* Diagonal Aero streaks (~56 deg slant, repeating cleanly across screen) */
-+            int d = (x * 10 + y * 6) % 240;
++            int pos = (x * 100 + y * 62) / 100;
++            int u = ((pos % span) + span) % span;
++            u = (u * 1000) / span;
 +            int a = 0;
-+            if (d >= 18 && d < 54)
++            int d1 = abs(u - 240);
++            if (d1 < 110)
 +            {
-+                int dist = abs(d - 36);
-+                a = 28 - (dist * 28) / 18;
++                int t = 110 - d1;
++                a += (t * t * 22) / (110 * 110);
 +            }
-+            else if (d >= 64 && d < 82)
++            int d2 = abs(u - 410);
++            if (d2 < 36)
 +            {
-+                int dist = abs(d - 73);
-+                a = 18 - (dist * 18) / 9;
++                int t = 36 - d2;
++                a += (t * t * 16) / (36 * 36);
 +            }
-+            else if (d >= 150 && d < 204)
++            int d3 = abs(u - 740);
++            if (d3 < 90)
 +            {
-+                int dist = abs(d - 177);
-+                a = 22 - (dist * 22) / 27;
++                int t = 90 - d3;
++                a += (t * t * 14) / (90 * 90);
 +            }
-+            /* Premultiplied ARGB32 pure white specular sheen */
++            if (a > 32) a = 32;
 +            if (a > 0)
 +            {
-+                uint32_t u = (uint32_t)a;
-+                px[(size_t)y * (size_t)width + (size_t)x] = (u << 24) | (u << 16) | (u << 8) | u;
++                uint32_t c = (uint32_t)a;
++                px[(size_t)y * (size_t)width + (size_t)x] = (c << 24) | (c << 16) | (c << 8) | c;
 +            }
 +        }
 +    }
-+    xcb_gcontext_t gc = xcb_generate_id(conn);
-+    xcb_create_gc(conn, gc, sheen_pm, 0, NULL);
-+    /* Upload in horizontal strips to stay well below X11 max request length */
-+    int strip = 32;
-+    for (int y = 0; y < height; y += strip)
-+    {
-+        int rows = (y + strip <= height) ? strip : (height - y);
-+        xcb_put_image(conn, XCB_IMAGE_FORMAT_Z_PIXMAP, sheen_pm, gc,
-+                      (uint16_t)width, (uint16_t)rows, 0, (int16_t)y, 0, 32,
-+                      (uint32_t)((size_t)width * (size_t)rows * 4),
-+                      (const uint8_t *)(px + (size_t)y * (size_t)width));
-+    }
-+    xcb_free_gc(conn, gc);
++    upload_argb32(sheen_pm, width, height, px);
 +    free(px);
 +}
 +
@@ -329,8 +408,6 @@ index 59cf539..1342bc1 100644
 +{
 +    if (!aero_mode) return;
 +    free_aero_resources();
-+    blur_w = width;
-+    blur_h = height;
 +    int hw = (width + 1) / 2, hh = (height + 1) / 2;
 +    int qw = (hw + 1) / 2, qh = (hh + 1) / 2;
 +    if (hw < 1) hw = 1;
@@ -359,19 +436,12 @@ index 59cf539..1342bc1 100644
 +    set_bilinear(blur_ping_pic);
 +
 +    build_sheen();
-+    if (!mask_active)
-+    {
-+        mask_active = make_solid_alpha(0x9e00);    /* ~62% window frame over live glass */
-+        mask_inactive = make_solid_alpha(0x8200);  /* ~51% inactive frame */
-+        mask_glass = make_solid_alpha(0xa800);     /* ~66% taskbar / start menu over glass */
-+        mask_opaque = make_solid_alpha(0xe000);    /* ~88% when OpaqueBlend=1 */
-+    }
 +}
 +
  /* Windows ------------------------------------------------------------------- */
  
  static struct window **place_of(xcb_window_t id)
-@@ -139,10 +416,11 @@ static void update_region(struct window *w)
+@@ -139,10 +484,31 @@ static void update_region(struct window *w)
      w->region = xcb_generate_id(conn);
      xcb_xfixes_create_region_from_window(conn, w->region, w->id, XCB_SHAPE_SK_BOUNDING);
      /* The shape may be larger than the window, which shows only what is inside. */
@@ -382,10 +452,38 @@ index 59cf539..1342bc1 100644
      xcb_xfixes_intersect_region(conn, w->region, work, w->region);
 -    xcb_xfixes_translate_region(conn, w->region, w->x + w->border, w->y + w->border);
 +    xcb_xfixes_translate_region(conn, w->region, (int16_t)(w->x + w->border), (int16_t)(w->y + w->border));
++    w->sx = w->x;
++    w->sy = w->y;
++    w->sw = w->width + 2 * w->border;
++    w->sh = w->height + 2 * w->border;
++    if (aero_mode)
++    {
++        xcb_xfixes_fetch_region_reply_t *fr =
++            xcb_xfixes_fetch_region_reply(conn, xcb_xfixes_fetch_region(conn, w->region), NULL);
++        if (fr)
++        {
++            if (fr->extents.width > 0 && fr->extents.height > 0)
++            {
++                w->sx = fr->extents.x;
++                w->sy = fr->extents.y;
++                w->sw = fr->extents.width;
++                w->sh = fr->extents.height;
++            }
++            free(fr);
++        }
++    }
  }
  
  static void map(struct window *w)
-@@ -162,7 +440,7 @@ static void unmap(struct window *w, bool destroyed)
+@@ -152,6 +518,7 @@ static void map(struct window *w)
+     w->damage = xcb_generate_id(conn);
+     xcb_damage_create(conn, w->damage, w->id, XCB_DAMAGE_REPORT_LEVEL_NON_EMPTY);
+     w->damaged = false;
++    read_window_props(w);
+     update_region(w);
+     changed(w->region);
+ }
+@@ -162,7 +529,7 @@ static void unmap(struct window *w, bool destroyed)
      w->mapped = false;
      changed(w->region);
      drop_pixmap(w);
@@ -394,7 +492,7 @@ index 59cf539..1342bc1 100644
      w->damage = XCB_NONE;
  }
  
-@@ -183,12 +461,12 @@ static void add(xcb_window_t id)
+@@ -183,12 +550,18 @@ static void add(xcb_window_t id)
          w->width = g->width;
          w->height = g->height;
          w->border = g->border_width;
@@ -403,13 +501,19 @@ index 59cf539..1342bc1 100644
          w->region = new_region();
          xcb_shape_select_input(conn, id, 1);
 -        w->below = top; /* a new window is on top */
++        if (aero_mode)
++        {
++            uint32_t ev = XCB_EVENT_MASK_PROPERTY_CHANGE;
++            xcb_change_window_attributes(conn, id, XCB_CW_EVENT_MASK, &ev);
++            read_window_props(w);
++        }
 +        w->below = top;
          top = w;
 -        /* Its MapNotify, if any, is still to come or was before this list was made */
          if (a->map_state != XCB_MAP_STATE_UNMAPPED) map(w);
      }
      free(a);
-@@ -212,7 +490,6 @@ static void restack(struct window *w, xcb_window_t sibling)
+@@ -212,7 +585,6 @@ static void restack(struct window *w, xcb_window_t sibling)
      *place_of(w->id) = below;
      if (sibling != XCB_NONE && !find(sibling))
      {
@@ -417,16 +521,22 @@ index 59cf539..1342bc1 100644
          xcb_query_tree_reply_t *t = xcb_query_tree_reply(conn, xcb_query_tree(conn, screen->root), NULL);
          xcb_window_t *c = t ? xcb_query_tree_children(t) : NULL;
          int i = t ? xcb_query_tree_children_length(t) - 1 : -1;
-@@ -232,7 +509,7 @@ static void configure(const xcb_configure_notify_event_t *e)
+@@ -232,7 +604,13 @@ static void configure(const xcb_configure_notify_event_t *e)
      bool resized = e->width != w->width || e->height != w->height || e->border_width != w->border;
      bool moved = e->x != w->x || e->y != w->y;
      if (w->mapped && (moved || resized)) changed(w->region);
 -    if (w->mapped && moved && !resized) xcb_xfixes_translate_region(conn, w->region, e->x - w->x, e->y - w->y);
-+    if (w->mapped && moved && !resized) xcb_xfixes_translate_region(conn, w->region, (int16_t)(e->x - w->x), (int16_t)(e->y - w->y));
++    if (w->mapped && moved && !resized)
++    {
++        int dx = e->x - w->x, dy = e->y - w->y;
++        xcb_xfixes_translate_region(conn, w->region, (int16_t)dx, (int16_t)dy);
++        w->sx += dx;
++        w->sy += dy;
++    }
      w->x = e->x;
      w->y = e->y;
      w->width = e->width;
-@@ -240,7 +517,7 @@ static void configure(const xcb_configure_notify_event_t *e)
+@@ -240,7 +618,7 @@ static void configure(const xcb_configure_notify_event_t *e)
      w->border = e->border_width;
      if (w->mapped && resized)
      {
@@ -435,7 +545,7 @@ index 59cf539..1342bc1 100644
          update_region(w);
      }
      if (w->mapped && (moved || resized)) changed(w->region);
-@@ -267,12 +544,16 @@ static void make_buffers(void)
+@@ -267,12 +645,16 @@ static void make_buffers(void)
      {
          struct buffer *b = &buffers[i];
          b->pixmap = xcb_generate_id(conn);
@@ -454,7 +564,7 @@ index 59cf539..1342bc1 100644
      waiting = false;
      everything_changed();
  }
-@@ -284,16 +565,13 @@ static void collect_damage(void)
+@@ -284,16 +666,13 @@ static void collect_damage(void)
          if (!w->mapped || !w->damaged) continue;
          w->damaged = false;
          xcb_damage_subtract(conn, w->damage, XCB_NONE, work);
@@ -472,7 +582,7 @@ index 59cf539..1342bc1 100644
  static bool hold_server(void)
  {
      struct window *w = top;
-@@ -310,6 +588,237 @@ static bool hold_server(void)
+@@ -310,6 +689,317 @@ static bool hold_server(void)
      return true;
  }
  
@@ -487,14 +597,16 @@ index 59cf539..1342bc1 100644
 +                              XCB_RENDER_CP_SUBWINDOW_MODE, &mode);
 +}
 +
-+/* Aero Glass drawing helpers ------------------------------------------------- */
++/* Aero Glass GPU rendering --------------------------------------------------- */
 +
 +static void draw_shadow(xcb_render_picture_t dst, int x, int y, int w, int h)
 +{
-+    /* Skip shadow on maximized / edge-to-edge windows */
 +    if (w >= width && h >= height - 48) return;
++    /* Smooth 10-ring feathered drop shadow (avoids visible boxy steps) */
 +    static const struct { int pad; int dy; uint16_t a; } rings[] = {
-+        {8, 3, 0x1000}, {5, 2, 0x1800}, {3, 1, 0x2200}, {1, 1, 0x2c00},
++        {13, 4, 0x0280}, {11, 4, 0x0380}, {9, 3, 0x0480}, {8, 3, 0x0580},
++        {7, 2, 0x0680},  {6, 2, 0x0780},  {5, 2, 0x0880}, {4, 1, 0x0980},
++        {3, 1, 0x0a80},  {2, 1, 0x0b80},
 +    };
 +    xcb_xfixes_set_picture_clip_region(conn, dst, XCB_NONE, 0, 0);
 +    for (size_t i = 0; i < sizeof(rings) / sizeof(rings[0]); i++)
@@ -508,20 +620,25 @@ index 59cf539..1342bc1 100644
 +    }
 +}
 +
-+/* GPU-accelerated dual-scale Kawase frosted glass blur + DWM color tint + diagonal sheen
-+ * applied strictly inside glass_rects[0..rect_count-1] on screen. */
-+static void apply_aero_glass(xcb_render_picture_t dst, const xcb_rectangle_t *glass_rects, int rect_count,
-+                             int bx, int by, int bw, int bh, bool active, bool is_dock_glass)
++/* GPU-accelerated dual-scale Kawase frosted glass blur + live DWM colorization
++ * + subtle screen-space Aero diagonal reflections, clipped to (r INTERSECT win_region). */
++static void apply_aero_glass(xcb_render_picture_t dst, xcb_xfixes_region_t win_region,
++                             const xcb_rectangle_t *r, bool active, bool dark_depth)
 +{
-+    if (rect_count <= 0 || !blur_half_pic || !blur_qtr_pic || !blur_ping_pic) return;
++    if (!r || r->width == 0 || r->height == 0 || !blur_half_pic || !blur_qtr_pic || !blur_ping_pic)
++        return;
 +
-+    /* Clamp bounding box to screen */
-+    int x1 = bx < 0 ? 0 : bx, y1 = by < 0 ? 0 : by;
-+    int x2 = (bx + bw) > width ? width : (bx + bw);
-+    int y2 = (by + bh) > height ? height : (by + bh);
++    int x1 = r->x < 0 ? 0 : r->x;
++    int y1 = r->y < 0 ? 0 : r->y;
++    int x2 = (r->x + r->width) > width ? width : (r->x + r->width);
++    int y2 = (r->y + r->height) > height ? height : (r->y + r->height);
 +    if (x2 <= x1 || y2 <= y1) return;
 +
-+    int hx1 = x1 / 2, hy1 = y1 / 2, hw = (x2 - x1 + 3) / 2, hh = (y2 - y1 + 3) / 2;
++    int sx1 = x1 > 12 ? x1 - 12 : 0, sy1 = y1 > 12 ? y1 - 12 : 0;
++    int sx2 = x2 + 12 < width ? x2 + 12 : width;
++    int sy2 = y2 + 12 < height ? y2 + 12 : height;
++
++    int hx1 = sx1 / 2, hy1 = sy1 / 2, hw = (sx2 - sx1 + 3) / 2, hh = (sy2 - sy1 + 3) / 2;
 +    int qx1 = hx1 / 2, qy1 = hy1 / 2, qw = (hw + 3) / 2, qh = (hh + 3) / 2;
 +    if (hw < 1) hw = 1;
 +    if (hh < 1) hh = 1;
@@ -541,16 +658,18 @@ index 59cf539..1342bc1 100644
 +                         (int16_t)qx1, (int16_t)qy1, 0, 0, (int16_t)qx1, (int16_t)qy1, (uint16_t)qw, (uint16_t)qh);
 +    set_scale_transform(blur_half_pic, 1.0, 1.0, 0.0, 0.0);
 +
-+    /* Pass 3: Kawase diagonal micro-offset ping-pong for silky frosted blur */
-+    set_scale_transform(blur_qtr_pic, 1.0, 1.0, 0.65, 0.65);
++    /* Pass 3: Dual-axis Kawase micro-offset ping-pong for frosted glass */
++    set_scale_transform(blur_qtr_pic, 1.0, 1.0, 0.60, 0.60);
 +    xcb_render_composite(conn, XCB_RENDER_PICT_OP_SRC, blur_qtr_pic, XCB_NONE, blur_ping_pic,
 +                         (int16_t)qx1, (int16_t)qy1, 0, 0, (int16_t)qx1, (int16_t)qy1, (uint16_t)qw, (uint16_t)qh);
-+    set_scale_transform(blur_ping_pic, 1.0, 1.0, -0.65, -0.65);
++    set_scale_transform(blur_ping_pic, 1.0, 1.0, -0.60, 0.60);
 +    xcb_render_composite(conn, XCB_RENDER_PICT_OP_SRC, blur_ping_pic, XCB_NONE, blur_qtr_pic,
 +                         (int16_t)qx1, (int16_t)qy1, 0, 0, (int16_t)qx1, (int16_t)qy1, (uint16_t)qw, (uint16_t)qh);
 +
-+    /* Pass 4: Upsample 4x back onto dst clipped strictly to glass_rects */
-+    xcb_xfixes_set_region(conn, clip, (uint32_t)rect_count, glass_rects);
++    /* Pass 4: Upsample 4x back onto dst clipped strictly to (r INTERSECT win_region) */
++    xcb_xfixes_set_region(conn, clip, 1, r);
++    if (win_region)
++        xcb_xfixes_intersect_region(conn, clip, win_region, clip);
 +    xcb_xfixes_set_picture_clip_region(conn, dst, clip, 0, 0);
 +    set_scale_transform(blur_qtr_pic, 0.25, 0.25, 0.0, 0.0);
 +    xcb_render_composite(conn, XCB_RENDER_PICT_OP_SRC, blur_qtr_pic, XCB_NONE, dst,
@@ -558,27 +677,38 @@ index 59cf539..1342bc1 100644
 +                         (uint16_t)(x2 - x1), (uint16_t)(y2 - y1));
 +    set_scale_transform(blur_qtr_pic, 1.0, 1.0, 0.0, 0.0);
 +
-+    /* Pass 5: Authentic Windows 7 DWM colorization tint (premultiplied!) */
-+    double base_a = dwm_opaque ? 0.72 : (is_dock_glass ? 0.42 : (active ? 0.38 : 0.20));
-+    base_a += (dwm_balance / 100.0) * 0.16;
-+    if (base_a > 0.85) base_a = 0.85;
-+    uint16_t ta = (uint16_t)(base_a * 65535.0);
++    /* Pass 5: Subtle dark glass depth on Taskbar / Start Menu for white-text legibility */
++    if (dark_depth && !dwm_opaque)
++    {
++        xcb_render_color_t depth = {0x0400, 0x0800, 0x1000, 0x3800};
++        xcb_render_fill_rectangles(conn, XCB_RENDER_PICT_OP_OVER, dst, depth, 1, r);
++    }
++
++    /* Pass 6: Live Windows 7 DWM Colorization tint (premultiplied) */
++    double base_a;
++    if (dwm_opaque)
++        base_a = active ? 0.86 : 0.68;
++    else if (active || dark_depth)
++        base_a = 0.22 + (dwm_balance / 100.0) * 0.45;
++    else
++        base_a = 0.12 + (dwm_balance / 100.0) * 0.22;
++    if (base_a > 0.88) base_a = 0.88;
 +    xcb_render_color_t tint = {
 +        (uint16_t)((dwm_r * 257.0) * base_a),
 +        (uint16_t)((dwm_g * 257.0) * base_a),
 +        (uint16_t)((dwm_b * 257.0) * base_a),
-+        ta,
++        (uint16_t)(base_a * 65535.0),
 +    };
-+    xcb_render_fill_rectangles(conn, XCB_RENDER_PICT_OP_OVER, dst, tint, (uint32_t)rect_count, glass_rects);
++    xcb_render_fill_rectangles(conn, XCB_RENDER_PICT_OP_OVER, dst, tint, 1, r);
 +
-+    /* Subtle bright frosted lift on inactive frames (classic Windows 7 pale frost) */
-+    if (!active && !is_dock_glass)
++    /* Subtle frosted lift on inactive frames */
++    if (!active && !dark_depth)
 +    {
-+        xcb_render_color_t frost = {0x2200, 0x2600, 0x2c00, 0x2c00};
-+        xcb_render_fill_rectangles(conn, XCB_RENDER_PICT_OP_OVER, dst, frost, (uint32_t)rect_count, glass_rects);
++        xcb_render_color_t frost = {0x1c00, 0x2000, 0x2600, 0x2200};
++        xcb_render_fill_rectangles(conn, XCB_RENDER_PICT_OP_OVER, dst, frost, 1, r);
 +    }
 +
-+    /* Pass 6: Screen-space diagonal Aero glass reflection streaks */
++    /* Pass 7: Screen-space Aero diagonal glass reflection */
 +    if (sheen_pic)
 +    {
 +        xcb_render_composite(conn, XCB_RENDER_PICT_OP_OVER, sheen_pic, XCB_NONE, dst,
@@ -588,42 +718,20 @@ index 59cf539..1342bc1 100644
 +    xcb_xfixes_set_picture_clip_region(conn, dst, XCB_NONE, 0, 0);
 +}
 +
-+static void draw_aero_bevel(xcb_render_picture_t dst, int x, int y, int w, int h, bool active, bool dock_only_top)
++static void composite_window_rect(xcb_render_picture_t dst, struct window *w,
++                                  const xcb_rectangle_t *r, uint8_t op)
 +{
-+    xcb_xfixes_set_picture_clip_region(conn, dst, XCB_NONE, 0, 0);
-+    xcb_render_color_t rim = active ? (xcb_render_color_t){0x0800, 0x1000, 0x1a00, 0x9800}
-+                                    : (xcb_render_color_t){0x1800, 0x2000, 0x2800, 0x6000};
-+    xcb_render_color_t hi  = active ? (xcb_render_color_t){0x9000, 0xa800, 0xc000, 0x9800}
-+                                    : (xcb_render_color_t){0x6800, 0x7400, 0x8000, 0x6800};
-+    if (dock_only_top)
-+    {
-+        xcb_rectangle_t r1 = {(int16_t)x, (int16_t)y, (uint16_t)w, 1};
-+        xcb_rectangle_t r2 = {(int16_t)x, (int16_t)(y + 1), (uint16_t)w, 1};
-+        xcb_render_fill_rectangles(conn, XCB_RENDER_PICT_OP_OVER, dst, rim, 1, &r1);
-+        xcb_render_fill_rectangles(conn, XCB_RENDER_PICT_OP_OVER, dst, hi, 1, &r2);
-+        return;
-+    }
-+    if (w < 4 || h < 4) return;
-+    xcb_rectangle_t outer[4] = {
-+        {(int16_t)x, (int16_t)y, (uint16_t)w, 1},
-+        {(int16_t)x, (int16_t)(y + h - 1), (uint16_t)w, 1},
-+        {(int16_t)x, (int16_t)y, 1, (uint16_t)h},
-+        {(int16_t)(x + w - 1), (int16_t)y, 1, (uint16_t)h},
-+    };
-+    xcb_rectangle_t inner[4] = {
-+        {(int16_t)(x + 1), (int16_t)(y + 1), (uint16_t)(w - 2), 1},
-+        {(int16_t)(x + 1), (int16_t)(y + h - 2), (uint16_t)(w - 2), 1},
-+        {(int16_t)(x + 1), (int16_t)(y + 1), 1, (uint16_t)(h - 2)},
-+        {(int16_t)(x + w - 2), (int16_t)(y + 1), 1, (uint16_t)(h - 2)},
-+    };
-+    xcb_render_fill_rectangles(conn, XCB_RENDER_PICT_OP_OVER, dst, rim, 4, outer);
-+    xcb_render_fill_rectangles(conn, XCB_RENDER_PICT_OP_OVER, dst, hi, 4, inner);
++    if (r->width == 0 || r->height == 0) return;
++    xcb_xfixes_set_region(conn, clip, 1, r);
++    xcb_xfixes_intersect_region(conn, clip, w->region, clip);
++    xcb_xfixes_set_picture_clip_region(conn, dst, clip, 0, 0);
++    xcb_render_composite(conn, op, w->picture, XCB_NONE, dst,
++                         (int16_t)(r->x - w->x), (int16_t)(r->y - w->y), 0, 0,
++                         r->x, r->y, r->width, r->height);
 +}
 +
 +static void show_aero(struct buffer *b)
 +{
-+    /* Collect mapped windows in bottom-to-top stacking order so every Aero glass
-+     * surface blurs the true live backdrop already rendered underneath it. */
 +    struct window *stack[512];
 +    int count = 0;
 +    for (struct window *w = top; w && count < 512; w = w->below)
@@ -634,72 +742,154 @@ index 59cf539..1342bc1 100644
 +    xcb_xfixes_set_picture_clip_region(conn, b->picture, XCB_NONE, 0, 0);
 +    xcb_render_fill_rectangles(conn, XCB_RENDER_PICT_OP_SRC, b->picture, black, 1, &all);
 +
++    /* Pass 0: the wallpaper (Progman) always sits at the very bottom, whatever X's stacking says. */
 +    for (int i = count - 1; i >= 0; i--)
 +    {
 +        struct window *w = stack[i];
++        if (!w->is_progman) continue;
++        ensure_picture(w);
++        xcb_xfixes_set_picture_clip_region(conn, b->picture, w->region, 0, 0);
++        xcb_render_composite(conn, XCB_RENDER_PICT_OP_SRC, w->picture, XCB_NONE, b->picture,
++                             0, 0, 0, 0, (int16_t)w->x, (int16_t)w->y,
++                             (uint16_t)(w->width + 2 * w->border), (uint16_t)(w->height + 2 * w->border));
++    }
++
++    /* Pass 1: 32-bit ARGB desktop overlay layers (WorkerW) only — skip 24-bit transition
++     * WorkerW windows whose unpainted pixels are black and would wipe Progman's wallpaper. */
++    for (int i = count - 1; i >= 0; i--)
++    {
++        struct window *w = stack[i];
++        if (!w->is_desktop || w->is_progman || w->depth != 32) continue;
++        ensure_picture(w);
++        xcb_xfixes_set_picture_clip_region(conn, b->picture, w->region, 0, 0);
++        xcb_render_composite(conn, XCB_RENDER_PICT_OP_OVER,
++                             w->picture, XCB_NONE, b->picture, 0, 0, 0, 0, (int16_t)w->x, (int16_t)w->y,
++                             (uint16_t)(w->width + 2 * w->border), (uint16_t)(w->height + 2 * w->border));
++    }
++
++    for (int i = count - 1; i >= 0; i--)
++    {
++        struct window *w = stack[i];
++        if (w->is_desktop) continue;
 +        ensure_picture(w);
 +        int fw = w->width + 2 * w->border;
 +        int fh = w->height + 2 * w->border;
-+        const struct aero_entry *ae = find_aero(w->id);
++        int sw = (w->sw > 0 && w->sw <= fw) ? w->sw : fw;
++        int sh = (w->sh > 0 && w->sh <= fh) ? w->sh : fh;
++        bool is_active = (w->id == active_window);
++        bool sheet_of_glass = w->has_margins &&
++                              (w->ext_l < 0 || w->ext_r < 0 || w->ext_t < 0 || w->ext_b < 0);
 +
-+        if (ae && ae->kind == AERO_FRAME && fw > ae->bl + ae->br && fh > ae->bt + ae->bb)
++        if ((w->blur_enable != 0 || sheet_of_glass) && w->depth == 32)
 +        {
-+            draw_shadow(b->picture, w->x, w->y, fw, fh);
-+            xcb_rectangle_t gr[4];
-+            int gn = 0;
-+            if (ae->bt > 0)
-+                gr[gn++] = (xcb_rectangle_t){(int16_t)w->x, (int16_t)w->y, (uint16_t)fw, (uint16_t)ae->bt};
-+            if (ae->bb > 0)
-+                gr[gn++] = (xcb_rectangle_t){(int16_t)w->x, (int16_t)(w->y + fh - ae->bb), (uint16_t)fw, (uint16_t)ae->bb};
-+            int mid_h = fh - ae->bt - ae->bb;
-+            if (mid_h > 0 && ae->bl > 0)
-+                gr[gn++] = (xcb_rectangle_t){(int16_t)w->x, (int16_t)(w->y + ae->bt), (uint16_t)ae->bl, (uint16_t)mid_h};
-+            if (mid_h > 0 && ae->br > 0)
-+                gr[gn++] = (xcb_rectangle_t){(int16_t)(w->x + fw - ae->br), (int16_t)(w->y + ae->bt), (uint16_t)ae->br, (uint16_t)mid_h};
++            bool dark = w->is_taskbar || w->is_startmenu;
++            if (!w->is_taskbar)
++                draw_shadow(b->picture, w->sx, w->sy, sw, sh);
 +
-+            apply_aero_glass(b->picture, gr, gn, w->x, w->y, fw, fh, ae->active != 0, false);
-+
-+            /* Blend frame chrome (titlebar text, icon, glowing Min/Max/Close) over frosted glass */
-+            xcb_xfixes_set_region(conn, clip, (uint32_t)gn, gr);
-+            xcb_xfixes_intersect_region(conn, clip, w->region, clip);
-+            xcb_xfixes_set_picture_clip_region(conn, b->picture, clip, 0, 0);
-+            xcb_render_picture_t m = dwm_opaque ? mask_opaque : (ae->active ? mask_active : mask_inactive);
-+            xcb_render_composite(conn, XCB_RENDER_PICT_OP_OVER, w->picture, m, b->picture,
-+                                 0, 0, 0, 0, (int16_t)w->x, (int16_t)w->y, (uint16_t)fw, (uint16_t)fh);
-+
-+            /* Crisp opaque client interior */
-+            int cw = fw - ae->bl - ae->br, ch = fh - ae->bt - ae->bb;
-+            if (cw > 0 && ch > 0)
++            if (w->blur_enable == 2 && !sheet_of_glass && w->blur_r > w->blur_l && w->blur_b > w->blur_t)
 +            {
-+                xcb_rectangle_t cr = {(int16_t)(w->x + ae->bl), (int16_t)(w->y + ae->bt), (uint16_t)cw, (uint16_t)ch};
-+                xcb_xfixes_set_region(conn, clip, 1, &cr);
-+                xcb_xfixes_intersect_region(conn, clip, w->region, clip);
-+                xcb_xfixes_set_picture_clip_region(conn, b->picture, clip, 0, 0);
++                /* Partial DWM blur-behind region: opaque OP_SRC outside, blurred + OP_OVER inside */
++                xcb_xfixes_set_picture_clip_region(conn, b->picture, w->region, 0, 0);
 +                xcb_render_composite(conn, XCB_RENDER_PICT_OP_SRC, w->picture, XCB_NONE, b->picture,
-+                                     (int16_t)ae->bl, (int16_t)ae->bt, 0, 0,
-+                                     (int16_t)(w->x + ae->bl), (int16_t)(w->y + ae->bt), (uint16_t)cw, (uint16_t)ch);
++                                     0, 0, 0, 0, (int16_t)w->x, (int16_t)w->y, (uint16_t)fw, (uint16_t)fh);
++                xcb_rectangle_t gr = {
++                    (int16_t)(w->x + w->blur_l), (int16_t)(w->y + w->blur_t),
++                    (uint16_t)(w->blur_r - w->blur_l), (uint16_t)(w->blur_b - w->blur_t),
++                };
++                apply_aero_glass(b->picture, w->region, &gr, true, dark);
++                composite_window_rect(b->picture, w, &gr, XCB_RENDER_PICT_OP_OVER);
 +            }
-+            draw_aero_bevel(b->picture, w->x, w->y, fw, fh, ae->active != 0, false);
++            else
++            {
++                /* Full-window DWM blur-behind or sheet-of-glass */
++                xcb_rectangle_t gr = {(int16_t)w->sx, (int16_t)w->sy, (uint16_t)sw, (uint16_t)sh};
++                apply_aero_glass(b->picture, w->region, &gr, true, dark);
++                xcb_xfixes_set_picture_clip_region(conn, b->picture, w->region, 0, 0);
++                xcb_render_composite(conn, XCB_RENDER_PICT_OP_OVER, w->picture, XCB_NONE, b->picture,
++                                     0, 0, 0, 0, (int16_t)w->x, (int16_t)w->y, (uint16_t)fw, (uint16_t)fh);
++            }
 +        }
-+        else if (ae && ae->kind == AERO_GLASS)
++        else if (w->has_margins && w->depth == 32)
 +        {
-+            bool is_taskbar = (fw >= width - 4 && fh <= 64);
-+            if (!is_taskbar)
-+                draw_shadow(b->picture, w->x, w->y, fw, fh);
-+            xcb_rectangle_t gr = {(int16_t)w->x, (int16_t)w->y, (uint16_t)fw, (uint16_t)fh};
-+            apply_aero_glass(b->picture, &gr, 1, w->x, w->y, fw, fh, true, is_taskbar);
++            int gl = w->nc_l + (w->ext_l > 0 ? w->ext_l : 0);
++            int gr_m = w->nc_r + (w->ext_r > 0 ? w->ext_r : 0);
++            int ext_t = w->ext_t > 0 ? w->ext_t : ((w->is_cabinet && fh >= 120) ? 35 : 0);
++            int gt = w->nc_t + ext_t;
++            int gb = w->nc_b + (w->ext_b > 0 ? w->ext_b : 0);
++
++            draw_shadow(b->picture, w->sx, w->sy, sw, sh);
++
++            if (gl + gr_m >= fw || gt + gb >= fh)
++            {
++                xcb_rectangle_t gr = {(int16_t)w->sx, (int16_t)w->sy, (uint16_t)sw, (uint16_t)sh};
++                apply_aero_glass(b->picture, w->region, &gr, is_active, false);
++                xcb_xfixes_set_picture_clip_region(conn, b->picture, w->region, 0, 0);
++                xcb_render_composite(conn, XCB_RENDER_PICT_OP_OVER, w->picture, XCB_NONE, b->picture,
++                                     0, 0, 0, 0, (int16_t)w->x, (int16_t)w->y, (uint16_t)fw, (uint16_t)fh);
++            }
++            else
++            {
++                xcb_rectangle_t strips[4];
++                int n = 0;
++                if (gt > 0)
++                    strips[n++] = (xcb_rectangle_t){(int16_t)w->x, (int16_t)w->y, (uint16_t)fw, (uint16_t)gt};
++                if (gb > 0)
++                    strips[n++] = (xcb_rectangle_t){(int16_t)w->x, (int16_t)(w->y + fh - gb), (uint16_t)fw, (uint16_t)gb};
++                int mid_h = fh - gt - gb;
++                if (mid_h > 0 && gl > 0)
++                    strips[n++] = (xcb_rectangle_t){(int16_t)w->x, (int16_t)(w->y + gt), (uint16_t)gl, (uint16_t)mid_h};
++                if (mid_h > 0 && gr_m > 0)
++                    strips[n++] = (xcb_rectangle_t){(int16_t)(w->x + fw - gr_m), (int16_t)(w->y + gt), (uint16_t)gr_m, (uint16_t)mid_h};
++
++                for (int s = 0; s < n; s++)
++                {
++                    apply_aero_glass(b->picture, w->region, &strips[s], is_active, false);
++                    composite_window_rect(b->picture, w, &strips[s], XCB_RENDER_PICT_OP_OVER);
++                }
++
++                /* Opaque client interior: OP_SRC preserves GDI / 3D rendering untouched */
++                xcb_rectangle_t cr = {
++                    (int16_t)(w->x + gl), (int16_t)(w->y + gt),
++                    (uint16_t)(fw - gl - gr_m), (uint16_t)(fh - gt - gb),
++                };
++                composite_window_rect(b->picture, w, &cr, XCB_RENDER_PICT_OP_SRC);
++            }
++        }
++        else if (w->is_tasklist)
++        {
++            if (w->depth != 32) continue; /* skip opaque-black 24-bit TaskListThumbnailWnd backing */
++            /* TaskListOverlayWnd: render Aero Glass behind the popup and inset past its
++             * opaque-black DWM backing margin so it never draws a black box. */
++            int pad = (sw > 36 && sh > 36) ? 10 : 0;
++            xcb_rectangle_t gr = {
++                (int16_t)(w->sx + pad), (int16_t)(w->sy + pad),
++                (uint16_t)(sw - 2 * pad), (uint16_t)(sh - 2 * pad),
++            };
++            draw_shadow(b->picture, gr.x, gr.y, gr.width, gr.height);
++            apply_aero_glass(b->picture, w->region, &gr, true, true);
++            composite_window_rect(b->picture, w, &gr, XCB_RENDER_PICT_OP_OVER);
++            xcb_xfixes_set_picture_clip_region(conn, b->picture, XCB_NONE, 0, 0);
++            xcb_render_color_t rim = {0x9000, 0xa800, 0xc000, 0x9000};
++            xcb_rectangle_t bdr[4] = {
++                {gr.x, gr.y, gr.width, 1},
++                {gr.x, (int16_t)(gr.y + gr.height - 1), gr.width, 1},
++                {gr.x, gr.y, 1, gr.height},
++                {(int16_t)(gr.x + gr.width - 1), gr.y, 1, gr.height},
++            };
++            xcb_render_fill_rectangles(conn, XCB_RENDER_PICT_OP_OVER, b->picture, rim, 4, bdr);
++        }
++        else if (w->is_layered && w->depth == 32)
++        {
++            /* Native 32-bit ARGB layered window (Start Orb, user picture, tooltips, alpha shadows) */
 +            xcb_xfixes_set_picture_clip_region(conn, b->picture, w->region, 0, 0);
-+            xcb_render_picture_t m = dwm_opaque ? mask_opaque : mask_glass;
-+            xcb_render_composite(conn, XCB_RENDER_PICT_OP_OVER, w->picture, m, b->picture,
++            xcb_render_composite(conn, XCB_RENDER_PICT_OP_OVER, w->picture, XCB_NONE, b->picture,
 +                                 0, 0, 0, 0, (int16_t)w->x, (int16_t)w->y, (uint16_t)fw, (uint16_t)fh);
-+            draw_aero_bevel(b->picture, w->x, w->y, fw, fh, true, is_taskbar);
 +        }
 +        else
 +        {
-+            /* Normal window or 32-bit ARGB layered window (e.g., glowing Windows 7 Start Orb!) */
++            /* Plain opaque window (Classic theme, borderless popup, fullscreen game) */
 +            xcb_xfixes_set_picture_clip_region(conn, b->picture, w->region, 0, 0);
-+            uint8_t op = (w->depth == 32) ? XCB_RENDER_PICT_OP_OVER : XCB_RENDER_PICT_OP_SRC;
-+            xcb_render_composite(conn, op, w->picture, XCB_NONE, b->picture,
++            xcb_render_composite(conn, XCB_RENDER_PICT_OP_SRC, w->picture, XCB_NONE, b->picture,
 +                                 0, 0, 0, 0, (int16_t)w->x, (int16_t)w->y, (uint16_t)fw, (uint16_t)fh);
 +        }
 +    }
@@ -710,7 +900,7 @@ index 59cf539..1342bc1 100644
  /* Draws what changed into a free buffer and shows it. */
  static void show(void)
  {
-@@ -317,37 +826,36 @@ static void show(void)
+@@ -317,37 +1007,36 @@ static void show(void)
      bool held = hold_server();
      for (int i = 0; i < BUFFERS && !b; i++)
          if (!buffers[i].busy) b = &buffers[i];
@@ -724,13 +914,13 @@ index 59cf539..1342bc1 100644
 -    /* From the top to the bottom; what a window covers is done. */
 -    for (struct window *w = top; w; w = w->below)
 +    if (aero_mode)
-+    {
-+        show_aero(b);
-+    }
-+    else
      {
 -        if (!w->mapped) continue;
 -        if (!w->picture)
++        show_aero(b);
++    }
++    else
++    {
 +        /* Original upstream top-to-bottom zero-overhead path */
 +        for (struct window *w = top; w; w = w->below)
          {
@@ -769,7 +959,32 @@ index 59cf539..1342bc1 100644
      xcb_present_pixmap(conn, overlay, b->pixmap, ++serial, XCB_NONE, XCB_NONE, 0, 0, XCB_NONE, XCB_NONE, XCB_NONE,
                         XCB_PRESENT_OPTION_NONE, 0, 0, 0, 0, NULL);
      if (held) xcb_ungrab_server(conn);
-@@ -440,6 +948,30 @@ static void handle(const xcb_generic_event_t *event)
+@@ -397,6 +1086,24 @@ static void handle(const xcb_generic_event_t *event)
+     case XCB_GE_GENERIC:
+         if (((const xcb_ge_generic_event_t *)event)->extension == present_opcode) present_event((const void *)event);
+         break;
++    case XCB_PROPERTY_NOTIFY:
++    {
++        if (!aero_mode) break;
++        const xcb_property_notify_event_t *e = (const void *)event;
++        if (e->window == screen->root)
++        {
++            if (e->atom == atom_net_active) reload_active_window();
++            else if (e->atom == atom_dwm_color) reload_root_dwm_color();
++        }
++        else if ((w = find(e->window)) &&
++                 (e->atom == atom_dwm_blur || e->atom == atom_dwm_margins ||
++                  e->atom == atom_layered || e->atom == atom_class))
++        {
++            read_window_props(w);
++            if (w->mapped) changed(w->region);
++        }
++        break;
++    }
+     case XCB_CREATE_NOTIFY:
+         add(((const xcb_create_notify_event_t *)event)->window);
+         break;
+@@ -440,6 +1147,26 @@ static void handle(const xcb_generic_event_t *event)
      }
  }
  
@@ -777,7 +992,7 @@ index 59cf539..1342bc1 100644
 +{
 +    if (inotify_fd < 0) return;
 +    char buf[4096] __attribute__((aligned(__alignof__(struct inotify_event))));
-+    bool want_aero = false, want_dwm = false;
++    bool want_dwm = false;
 +    for (;;)
 +    {
 +        ssize_t n = read(inotify_fd, buf, sizeof(buf));
@@ -785,22 +1000,18 @@ index 59cf539..1342bc1 100644
 +        for (char *p = buf; p < buf + n; )
 +        {
 +            struct inotify_event *e = (struct inotify_event *)p;
-+            if (e->len > 0)
-+            {
-+                if (e->wd == ipc_watch && !strcmp(e->name, "aero.tsv")) want_aero = true;
-+                else if (e->wd == prefix_watch && !strcmp(e->name, "user.reg")) want_dwm = true;
-+            }
++            if (e->len > 0 && e->wd == prefix_watch && !strcmp(e->name, "user.reg"))
++                want_dwm = true;
 +            p += sizeof(*e) + e->len;
 +        }
 +    }
-+    if (want_aero) reload_aero_tsv();
-+    if (want_dwm) reload_dwm_color();
++    if (want_dwm) reload_dwm_color_from_reg();
 +}
 +
  /* Start ---------------------------------------------------------------------- */
  
  static int unavailable(const char *what)
-@@ -454,8 +986,15 @@ static const xcb_query_extension_reply_t *extension(xcb_extension_t *id)
+@@ -454,8 +1181,15 @@ static const xcb_query_extension_reply_t *extension(xcb_extension_t *id)
      return r && r->present ? r : NULL;
  }
  
@@ -810,23 +1021,22 @@ index 59cf539..1342bc1 100644
 +    for (int i = 1; i < argc; i++)
 +    {
 +        if (!strcmp(argv[i], "--aero")) aero_mode = true;
-+        else if (!strcmp(argv[i], "--ipc") && i + 1 < argc) ipc_dir = argv[++i];
++        else if (!strcmp(argv[i], "--ipc") && i + 1 < argc) i++;
 +        else if (!strcmp(argv[i], "--prefix") && i + 1 < argc) prefix_dir = argv[++i];
 +    }
 +
      int number;
      conn = xcb_connect(NULL, &number);
      if (xcb_connection_has_error(conn)) return unavailable("cannot connect to the X server");
-@@ -480,6 +1019,8 @@ int main(void)
+@@ -480,6 +1214,7 @@ int main(void)
      free(xcb_render_query_version_reply(conn, xcb_render_query_version(conn, 0, 11), NULL));
      formats = xcb_render_query_pict_formats_reply(conn, xcb_render_query_pict_formats(conn), NULL);
      if (!formats || !visual_format(screen->root_visual)) return unavailable("no picture format for the screen");
-+    fmt_argb32 = find_standard_format(32, false);
-+    fmt_a8 = find_standard_format(8, true);
++    fmt_argb32 = find_argb32_format();
  
      /* Only one program can do this. */
      xcb_generic_error_t *error = xcb_request_check(conn, xcb_composite_redirect_subwindows_checked(
-@@ -492,12 +1033,24 @@ int main(void)
+@@ -492,13 +1227,29 @@ int main(void)
      free(o);
      work = new_region();
      clip = new_region();
@@ -836,24 +1046,30 @@ index 59cf539..1342bc1 100644
                               XCB_PRESENT_EVENT_MASK_COMPLETE_NOTIFY | XCB_PRESENT_EVENT_MASK_IDLE_NOTIFY);
  
 -    /* The windows, and every change from here on */
+-    uint32_t events = XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY | XCB_EVENT_MASK_STRUCTURE_NOTIFY;
 +    if (aero_mode)
 +    {
++        atom_dwm_blur = intern_atom("_WIN4WINE_DWM_BLUR");
++        atom_dwm_margins = intern_atom("_WIN4WINE_DWM_MARGINS");
++        atom_dwm_color = intern_atom("_WIN4WINE_DWM_COLOR");
++        atom_layered = intern_atom("_WIN4WINE_LAYERED");
++        atom_class = intern_atom("_WIN4WINE_CLASS");
++        atom_net_active = intern_atom("_NET_ACTIVE_WINDOW");
++
 +        inotify_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
-+        if (inotify_fd >= 0)
-+        {
-+            if (ipc_dir)
-+                ipc_watch = inotify_add_watch(inotify_fd, ipc_dir, IN_MOVED_TO | IN_CLOSE_WRITE);
-+            if (prefix_dir)
-+                prefix_watch = inotify_add_watch(inotify_fd, prefix_dir, IN_MOVED_TO | IN_CLOSE_WRITE);
-+        }
-+        reload_aero_tsv();
-+        reload_dwm_color();
++        if (inotify_fd >= 0 && prefix_dir)
++            prefix_watch = inotify_add_watch(inotify_fd, prefix_dir, IN_MOVED_TO | IN_CLOSE_WRITE);
++        reload_dwm_color_from_reg();
++        reload_root_dwm_color();
++        reload_active_window();
 +    }
 +
-     uint32_t events = XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY | XCB_EVENT_MASK_STRUCTURE_NOTIFY;
++    uint32_t events = XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY | XCB_EVENT_MASK_STRUCTURE_NOTIFY |
++                      (aero_mode ? XCB_EVENT_MASK_PROPERTY_CHANGE : 0);
      xcb_grab_server(conn);
      xcb_change_window_attributes(conn, screen->root, XCB_CW_EVENT_MASK, &events);
-@@ -508,18 +1061,29 @@ int main(void)
+     xcb_query_tree_reply_t *t = xcb_query_tree_reply(conn, xcb_query_tree(conn, screen->root), NULL);
+@@ -508,18 +1259,30 @@ int main(void)
      xcb_ungrab_server(conn);
      xcb_flush(conn);
  
@@ -885,85 +1101,13 @@ index 59cf539..1342bc1 100644
 +            fds[1] = (struct pollfd){.fd = inotify_fd, .events = POLLIN};
 +            nfds = 2;
 +        }
-+        if (poll(fds, nfds, -1) < 0 && errno != EINTR) break;
++        int pr = poll(fds, nfds, -1);
++        if (pr < 0 && errno != EINTR) break;
 +        if (nfds == 2 && (fds[1].revents & POLLIN)) drain_inotify();
      }
 -    return 1; /* the X server ended */
 +    return 1;
  }
-diff --git a/bridge-wm/wm.c b/bridge-wm/wm.c
-index 93d1098..55da89c 100644
---- a/bridge-wm/wm.c
-+++ b/bridge-wm/wm.c
-@@ -194,7 +194,7 @@ static int area[4];
- #define MONITORS 16
- static int area_monitors[MONITORS][4], area_of[MONITORS][4], area_count, area_primary;
- static int area_known;
--static char *previous_snapshot, *previous_geometry, *previous_classes, *previous_owners, *previous_hung, *previous_pids;
-+static char *previous_snapshot, *previous_geometry, *previous_classes, *previous_owners, *previous_hung, *previous_pids, *previous_aero;
- 
- /* self.frames: frame (proxy) window -> native client, in insertion order */
- static struct { xcb_window_t frame, native; } *frames;
-@@ -3649,7 +3649,7 @@ static void kill_process(struct client *c, const char *expected)
- 
- static void snapshot(void)
- {
--    struct text lines = {0}, classes = {0}, owners = {0}, pids = {0};
-+    struct text lines = {0}, classes = {0}, owners = {0}, pids = {0}, aero = {0};
-     xcb_window_t focused = input_focus(), focused_id;
-     /* An XP menu can take focus without changing the EWMH active client.
-      * Do not keep stealing Win32 foreground from that menu back to a proxy. */
-@@ -3660,9 +3660,30 @@ static void snapshot(void)
-     text_add(&classes, "", 0);
-     text_add(&owners, "", 0);
-     text_add(&pids, "", 0);
-+    text_add(&aero, "", 0);
-     for (int i = 0; i < client_count; i++)
-     {
-         struct client *c = clients[i];
-+        /* Aero glass metadata for bridge-wm/frames.c (--aero):
-+         *   XID TAB kind(glass|frame) TAB active TAB left TAB right TAB top TAB bottom */
-+        if (!c->hidden && !c->fullscreen && !c->show_desktop)
-+        {
-+            if (c->kind == KIND_DOCK)
-+                text_printf(&aero, "%x\tglass\t1\t0\t0\t0\t0\n", c->id);
-+            else if (c->hwnd && c->kind == KIND_POPUP && c->geometry[2] >= 60 && c->geometry[3] >= 40)
-+                text_printf(&aero, "%x\tglass\t1\t0\t0\t0\t0\n", c->id);
-+            else if (!c->hwnd && c->kind == KIND_NORMAL && c->framed && c->has_extents)
-+            {
-+                xcb_window_t fid = native_frame(c->id);
-+                if (fid)
-+                    text_printf(&aero, "%x\tframe\t%d\t%d\t%d\t%d\t%d\n", fid,
-+                                c->id == active || c->id == focused_id,
-+                                c->extents[0], c->extents[1], c->extents[2], c->extents[3]);
-+            }
-+            else if (c->hwnd && c->kind == KIND_NORMAL && !is_frame(c->id) && c->geometry[2] >= 120 && c->geometry[3] >= 60)
-+                text_printf(&aero, "%x\tframe\t%d\t8\t8\t30\t8\n", c->id,
-+                            c->id == active || c->id == focused_id);
-+        }
-         if (c->kind != KIND_NORMAL || c->hwnd) continue;
-         /* Owned windows (dialogs) get a frame too, owned by their owner's
-          * frame as in XP, so without a taskbar button. */
-@@ -3682,6 +3703,11 @@ static void snapshot(void)
-         }
-         text_printf(&pids, "%x\t%u\n", c->id, c->pid);
-     }
-+    if (!same_text(aero.data, previous_aero))
-+    {
-+        write_ipc("aero.tmp", "aero.tsv", aero.data, aero.length);
-+        replace_text(&previous_aero, aero.data);
-+    }
-     if (!same_text(classes.data, previous_classes))
-     {
-         write_ipc("classes.tmp", "classes.tsv", classes.data, classes.length);
-@@ -3703,6 +3729,7 @@ static void snapshot(void)
-         write_ipc("windows.tmp", "windows.tsv", lines.data, lines.length);
-         replace_text(&previous_snapshot, lines.data);
-     }
-+    free(aero.data);
-     free(lines.data);
-     free(classes.data);
-     free(owners.data);
 diff --git a/docs/windows7.md b/docs/windows7.md
 index 9b7aa79..722911d 100644
 --- a/docs/windows7.md
@@ -980,19 +1124,38 @@ index 9b7aa79..722911d 100644
  
  ```sh
 diff --git a/session/setup-window.c b/session/setup-window.c
-index caf7183..22d671a 100644
+index caf7183..eb952da 100644
 --- a/session/setup-window.c
 +++ b/session/setup-window.c
-@@ -33,7 +33,7 @@ enum { ICON = 1 };
+@@ -33,13 +33,26 @@ enum { ICON = 1 };
  
  enum {
      ID_TABS = 100, ID_HEAD, ID_VERSION, ID_NEW, ID_LATEST, ID_NOTES, ID_UPDATE, ID_CHECK, ID_DAILY, ID_MASTER,
 -    ID_LIST, ID_X11, ID_WAYLAND, ID_SWITCH, ID_NEXT, ID_ADD,
-+    ID_LIST, ID_X11, ID_WAYLAND, ID_AERO, ID_SWITCH, ID_NEXT, ID_ADD,
++    ID_LIST, ID_X11, ID_WAYLAND, ID_AERO, ID_AERO_COLOR, ID_SWITCH, ID_NEXT, ID_ADD,
      ID_KIND, ID_ISO, ID_BROWSE, ID_FOUND, ID_AFTER,
      ID_BAR, ID_TEXT, ID_LOG,
      ID_STATE = 200, /* five of them, and their texts */
-@@ -666,20 +666,22 @@ static void make_shell_page(HWND page)
+     ID_STEP = 210,
+ };
+ 
++static const struct { const WCHAR *hex; const WCHAR *ja; const WCHAR *en; DWORD dwm; } aero_colors[] = {
++    { L"1f8ceb", L"スカイ（既定）", L"Sky (Default)", 0xc41f8ceb },
++    { L"0063b1", L"コバルト",       L"Cobalt",        0xc40063b1 },
++    { L"3b4d9b", L"トワイライト",   L"Twilight",      0xc43b4d9b },
++    { L"0097a7", L"シー",           L"Sea",           0xc40097a7 },
++    { L"16a34a", L"エメラルド",     L"Emerald",       0xc416a34a },
++    { L"d92638", L"ルビー",         L"Ruby",          0xc4d92638 },
++    { L"8b3dff", L"バイオレット",   L"Violet",        0xc48b3dff },
++    { L"e58a00", L"アンバー",       L"Amber",         0xc4e58a00 },
++    { L"475569", L"グラファイト",   L"Graphite",      0xc4475569 },
++    { L"b8dcff", L"フロスト",       L"Frost",         0xc4b8dcff },
++};
++
+ enum op { OP_STATUS = 1, OP_CHECK, OP_SETTINGS, OP_PROBE, OP_START, OP_PROGRESS, OP_SEEN, OP_SWITCH, OP_SWITCH_NOW };
+ 
+ static HINSTANCE instance;
+@@ -666,20 +679,27 @@ static void make_shell_page(HWND page)
  
          SendMessageW(list, LVM_INSERTCOLUMNW, i, (LPARAM)&column);
      }
@@ -1007,8 +1170,13 @@ index caf7183..22d671a 100644
 -    button(page, T("ログアウトして切り替える", "Log Off and Switch"), BS_DEFPUSHBUTTON | WS_GROUP, 16, 174, 170, ID_SWITCH);
 -    button(page, T("次のログインから使う", "Use From the Next Login"), 0, 192, 174, 160, ID_NEXT);
 -    button(page, T("シェルを追加...", "Add a Shell..."), 0, 358, 174, 148, ID_ADD);
-+    check_box(page, T("Windows 7 で Aero ガラス効果を使う（X11）", "Use Aero glass effects in Windows 7 (X11)"), 16, 163, 460, ID_AERO);
++    check_box(page, T("Windows 7 で Aero ガラス効果を使う（X11）", "Use Aero glass effects in Windows 7 (X11)"), 16, 163, 290, ID_AERO);
 +    EnableWindow(GetDlgItem(page, ID_AERO), FALSE);
++    HWND color_box = control(page, L"COMBOBOX", L"", WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL, 312, 161, 194, 180, ID_AERO_COLOR);
++    for (i = 0; i < (int)ARRAYSIZE(aero_colors); i++)
++        SendMessageW(color_box, CB_ADDSTRING, 0, (LPARAM)(japanese ? aero_colors[i].ja : aero_colors[i].en));
++    SendMessageW(color_box, CB_SETCURSEL, 0, 0);
++    EnableWindow(color_box, FALSE);
 +    button(page, T("ログアウトして切り替える", "Log Off and Switch"), BS_DEFPUSHBUTTON | WS_GROUP, 16, 188, 170, ID_SWITCH);
 +    button(page, T("次のログインから使う", "Use From the Next Login"), 0, 192, 188, 160, ID_NEXT);
 +    button(page, T("シェルを追加...", "Add a Shell..."), 0, 358, 188, 148, ID_ADD);
@@ -1022,35 +1190,74 @@ index caf7183..22d671a 100644
  }
  
  static int selected_shell(void)
-@@ -717,6 +719,7 @@ static void selection_changed(void)
+@@ -717,6 +737,9 @@ static void selection_changed(void)
      before = chosen;
      EnableWindow(GetDlgItem(pages[1], ID_X11), there);
      EnableWindow(GetDlgItem(pages[1], ID_WAYLAND), wayland);
-+    EnableWindow(GetDlgItem(pages[1], ID_AERO), there && !wcscmp(shells[chosen].key, L"win7") && !IsDlgButtonChecked(pages[1], ID_WAYLAND));
++    BOOL aero_ok = there && !wcscmp(shells[chosen].key, L"win7") && !IsDlgButtonChecked(pages[1], ID_WAYLAND);
++    EnableWindow(GetDlgItem(pages[1], ID_AERO), aero_ok);
++    EnableWindow(GetDlgItem(pages[1], ID_AERO_COLOR), aero_ok && IsDlgButtonChecked(pages[1], ID_AERO));
      choice_changed();
  }
  
-@@ -731,6 +734,7 @@ static void show_status(const struct reply *reply)
+@@ -731,6 +754,14 @@ static void show_status(const struct reply *reply)
      SetDlgItemTextW(pages[0], ID_VERSION, text);
      CheckDlgButton(pages[0], ID_DAILY, number(reply, "daily"));
      CheckDlgButton(pages[0], ID_MASTER, number(reply, "master"));
 +    CheckDlgButton(pages[1], ID_AERO, number(reply, "aero"));
++    if (value(reply, "aero_color", text, ARRAYSIZE(text)))
++    {
++        int ci = 0;
++        for (int j = 0; j < (int)ARRAYSIZE(aero_colors); j++)
++            if (!_wcsicmp(text, aero_colors[j].hex)) { ci = j; break; }
++        SendDlgItemMessageW(pages[1], ID_AERO_COLOR, CB_SETCURSEL, ci, 0);
++    }
      value(reply, "current", in_use, ARRAYSIZE(in_use));
      value(reply, "display", text, ARRAYSIZE(text));
      on_wayland = !wcscmp(text, L"wayland");
-@@ -934,8 +938,15 @@ static INT_PTR CALLBACK main_procedure(HWND hwnd, UINT message, WPARAM wparam, L
+@@ -934,8 +965,45 @@ static INT_PTR CALLBACK main_procedure(HWND hwnd, UINT message, WPARAM wparam, L
                  IsDlgButtonChecked(pages[0], ID_DAILY) ? L"1" : L"0", "master",
                  IsDlgButtonChecked(pages[0], ID_MASTER) ? L"1" : L"0", NULL);
              break;
 +        case ID_AERO:
++        {
++            BOOL on = IsDlgButtonChecked(pages[1], ID_AERO);
++            EnableWindow(GetDlgItem(pages[1], ID_AERO_COLOR), on);
 +            ask(hwnd, 0, L"settings", "daily", IsDlgButtonChecked(pages[0], ID_DAILY) ? L"1" : L"0",
 +                "master", IsDlgButtonChecked(pages[0], ID_MASTER) ? L"1" : L"0",
-+                "aero", IsDlgButtonChecked(pages[1], ID_AERO) ? L"1" : L"0", NULL);
++                "aero", on ? L"1" : L"0", NULL);
++            break;
++        }
++        case ID_AERO_COLOR:
++            if (HIWORD(wparam) == CBN_SELCHANGE)
++            {
++                int ci = (int)SendDlgItemMessageW(pages[1], ID_AERO_COLOR, CB_GETCURSEL, 0, 0);
++                if (ci >= 0 && ci < (int)ARRAYSIZE(aero_colors))
++                {
++                    HKEY hk;
++                    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\DWM", 0, NULL, 0, KEY_SET_VALUE, NULL, &hk, NULL) == ERROR_SUCCESS)
++                    {
++                        DWORD c = aero_colors[ci].dwm, bal = 45, opq = 0;
++                        RegSetValueExW(hk, L"ColorizationColor", 0, REG_DWORD, (const BYTE *)&c, sizeof(c));
++                        RegSetValueExW(hk, L"ColorizationColorBalance", 0, REG_DWORD, (const BYTE *)&bal, sizeof(bal));
++                        RegSetValueExW(hk, L"ColorizationOpaqueBlend", 0, REG_DWORD, (const BYTE *)&opq, sizeof(opq));
++                        RegCloseKey(hk);
++                    }
++                    ask(hwnd, 0, L"settings", "daily", IsDlgButtonChecked(pages[0], ID_DAILY) ? L"1" : L"0",
++                        "master", IsDlgButtonChecked(pages[0], ID_MASTER) ? L"1" : L"0",
++                        "aero", IsDlgButtonChecked(pages[1], ID_AERO) ? L"1" : L"0",
++                        "aero_color", aero_colors[ci].hex, NULL);
++                }
++            }
 +            break;
          case ID_X11:
          case ID_WAYLAND:
 +            if ((i = selected_shell()) >= 0)
-+                EnableWindow(GetDlgItem(pages[1], ID_AERO), *shells[i].state && !wcscmp(shells[i].key, L"win7") && !IsDlgButtonChecked(pages[1], ID_WAYLAND));
++            {
++                BOOL aero_ok = *shells[i].state && !wcscmp(shells[i].key, L"win7") && !IsDlgButtonChecked(pages[1], ID_WAYLAND);
++                EnableWindow(GetDlgItem(pages[1], ID_AERO), aero_ok);
++                EnableWindow(GetDlgItem(pages[1], ID_AERO_COLOR), aero_ok && IsDlgButtonChecked(pages[1], ID_AERO));
++            }
              choice_changed();
              break;
          case ID_SWITCH:
@@ -1174,10 +1381,10 @@ index 0000000..0861f33
 +	}
 +}
 diff --git a/w4w/internal/setuptool/setuptool.go b/w4w/internal/setuptool/setuptool.go
-index acd0397..b6c483c 100644
+index acd0397..f5f5657 100644
 --- a/w4w/internal/setuptool/setuptool.go
 +++ b/w4w/internal/setuptool/setuptool.go
-@@ -289,11 +289,38 @@ func display(wayland bool) string {
+@@ -289,11 +289,80 @@ func display(wayland bool) string {
  	return "X11"
  }
  
@@ -1207,16 +1414,58 @@ index acd0397..b6c483c 100644
 +	return save(path, cfg)
 +}
 +
++func (t *Tool) aeroColor() string {
++	var cfg map[string]any
++	if load(filepath.Join(t.Config, "win7-session.json"), &cfg) {
++		if s, ok := cfg["aero_color"].(string); ok && len(s) == 6 {
++			return strings.ToLower(s)
++		}
++	}
++	return "1f8ceb"
++}
++
++func (t *Tool) setAeroColor(hex string) error {
++	hex = strings.ToLower(strings.TrimPrefix(strings.TrimSpace(hex), "#"))
++	if len(hex) != 6 {
++		return nil
++	}
++	for _, c := range hex {
++		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
++			return nil
++		}
++	}
++	path := filepath.Join(t.Config, "win7-session.json")
++	var cfg map[string]any
++	prefix := ""
++	if load(path, &cfg) && cfg != nil {
++		cfg["aero_color"] = hex
++		if p, ok := cfg["prefix"].(string); ok {
++			prefix = p
++		}
++		if err := save(path, cfg); err != nil {
++			return err
++		}
++	}
++	if prefix == "" {
++		prefix = filepath.Join(t.Root, ".local/shared")
++	}
++	if t.exists(prefix) {
++		_ = write(filepath.Join(prefix, ".aero-color"), []byte(hex+" 45 0\n"))
++	}
++	return nil
++}
++
  func (t *Tool) status(w words, a *answer) {
  	s := t.settings()
  	a.add("version", t.inUse())
  	a.add("daily", flag(s.Daily))
  	a.add("master", flag(s.Master))
 +	a.add("aero", flag(t.aeroGlass()))
++	a.add("aero_color", t.aeroColor())
  	current := t.current()
  	next, wayland := t.next()
  	a.add("current", current)
-@@ -474,6 +501,11 @@ func (t *Tool) serve(r request) *answer {
+@@ -474,6 +543,16 @@ func (t *Tool) serve(r request) *answer {
  		if err := save(t.state("settings.json"), s); err != nil {
  			fail(err.Error())
  		}
@@ -1225,9 +1474,1688 @@ index acd0397..b6c483c 100644
 +				fail(err.Error())
 +			}
 +		}
++		if c, ok := r["aero_color"]; ok {
++			if err := t.setAeroColor(c); err != nil {
++				fail(err.Error())
++			}
++		}
  	case "probe":
  		key, text := Probe(r["media"], w.ja)
  		a.add("shell", key)
+diff --git a/wine/patches/series b/wine/patches/series
+index d591404..7f4c48b 100644
+--- a/wine/patches/series
++++ b/wine/patches/series
+@@ -542,3 +542,4 @@ wine-fixes/winegstreamer-avi-decoded-formats.patch
+ wine-fixes/services-query-dependencies.patch
+ wine-fixes/wbemprox-service-dependencies.patch
+ console/conhost-external-raster-font-width.patch
++win7-shell/win7-native-aero-composition.patch
+diff --git a/wine/patches/win7-shell/win7-native-aero-composition.patch b/wine/patches/win7-shell/win7-native-aero-composition.patch
+new file mode 100644
+index 0000000..e384259
+--- /dev/null
++++ b/wine/patches/win7-shell/win7-native-aero-composition.patch
+@@ -0,0 +1,1659 @@
++From: PastorCatto <builder@rgds-winxp.local>
++Subject: [PATCH] win7: native X11 Aero Glass composition via dwmapi, winex11.drv, and uxtheme
++
++Purpose: Enable native 32-bit ARGB Windows 7 Aero Glass composition under X11
++when WIN4WINE_COMPOSITED=1 (controlled by win7-session.json "aero_glass").
++
++Change:
++- include/wine/win4wine.h: add win4wine_composited() helper and DWM sync message IDs.
++- dlls/dwmapi: return DwmIsCompositionEnabled=TRUE when WIN4WINE_COMPOSITED=1,
++  wire DwmGetColorizationColor / DwmpGetColorizationParameters /
++  DwmpSetColorizationParameters to HKCU\Software\Microsoft\Windows\DWM, and
++  publish DwmEnableBlurBehindWindow + DwmExtendFrameIntoClientArea regions.
++- dlls/winex11.drv: give composited windows a true 32-bit ARGB visual, preserve
++  8-bit per-pixel alpha on surface flush, and publish _WIN4WINE_DWM_BLUR,
++  _WIN4WINE_DWM_MARGINS, _WIN4WINE_LAYERED, and _WIN4WINE_DWM_COLOR X11 properties.
++- dlls/uxtheme: support IsCompositionActive(), DWMWindow atlas pieces from
++  aero.msstyles, and 32-bit ARGB non-client glass frame rendering.
++
++Scope: WIN4WINE_SHELL=win7 with WIN4WINE_COMPOSITED=1 only; zero behavioral
++change when WIN4WINE_COMPOSITED is unset.
++---
++diff --git a/dlls/dwmapi/Makefile.in b/dlls/dwmapi/Makefile.in
++index 7df79cf..18e9a0f 100644
++--- a/dlls/dwmapi/Makefile.in
+++++ b/dlls/dwmapi/Makefile.in
++@@ -1,5 +1,5 @@
++ MODULE    = dwmapi.dll
++-IMPORTS   = user32
+++IMPORTS   = user32 gdi32 advapi32
++ IMPORTLIB = dwmapi
++ 
++ SOURCES = \
++diff --git a/dlls/dwmapi/dwmapi.spec b/dlls/dwmapi/dwmapi.spec
++index cfdf59b..d1518fb 100644
++--- a/dlls/dwmapi/dwmapi.spec
+++++ b/dlls/dwmapi/dwmapi.spec
++@@ -3,10 +3,12 @@
++ 102 stdcall DwmEnableComposition(long)
++ 103 stdcall -noname -arch=win64 DwmpRestartComposition()
++ 103 stub -noname -arch=win32 DwmpRestartComposition
++-104 stub -noname DwmpSetColorizationColor
+++104 stdcall -noname -arch=win64 DwmpSetColorizationColor(long long long)
+++104 stub -noname -arch=win32 DwmpSetColorizationColor
++ 105 stub -noname DwmpStartOrStopFlip3D
++ 106 stdcall -noname DwmpIsCompositionCapable(ptr ptr)
++-107 stub -noname DwmpGetGlobalState
+++107 stdcall -noname -arch=win64 DwmpGetGlobalState(ptr)
+++107 stub -noname -arch=win32 DwmpGetGlobalState
++ 108 stub -noname DwmpEnableRedirection
++ 109 stub -noname DwmpOpenGraphicsStream
++ 110 stub -noname DwmpCloseGraphicsStream
++@@ -28,7 +30,7 @@
++ 128 stub DwmpDxgiIsThreadDesktopComposited
++ 129 stub -noname DwmpDxgiDisableRedirection
++ 130 stub -noname DwmpDxgiEnableRedirection
++-131 stub -noname DwmpSetColorizationParameters
+++131 stdcall -noname DwmpSetColorizationParameters(ptr long)
++ 132 stub -noname DwmpGetCompositionTimingInfoEx
++ 133 stub DwmpDxUpdateWindowRedirectionBltSurface
++ 134 stub -noname DwmpDxSetContentHostingInformation
++diff --git a/dlls/dwmapi/dwmapi_main.c b/dlls/dwmapi/dwmapi_main.c
++index 3972915..d8a2106 100644
++--- a/dlls/dwmapi/dwmapi_main.c
+++++ b/dlls/dwmapi/dwmapi_main.c
++@@ -27,12 +27,68 @@
++ #include "winbase.h"
++ #include "wingdi.h"
++ #include "winuser.h"
+++#include "winreg.h"
++ #include "dwmapi.h"
++ #include "wine/debug.h"
++ #include "wine/win4wine.h"
++ 
++ WINE_DEFAULT_DEBUG_CHANNEL(dwmapi);
++ 
+++static const WCHAR dwm_reg_keyW[] = L"Software\\Microsoft\\Windows\\DWM";
+++
+++struct dwm_colorization_params
+++{
+++    DWORD color;
+++    DWORD afterglow;
+++    DWORD color_balance;
+++    DWORD afterglow_balance;
+++    DWORD blur_balance;
+++    DWORD glass_reflection_intensity;
+++    BOOL  opaque_blend;
+++};
+++
+++static DWORD read_dwm_dword(HKEY hkey, const WCHAR *name, DWORD fallback)
+++{
+++    DWORD val = fallback, type = 0, size = sizeof(val);
+++
+++    if (!hkey) return fallback;
+++    if (RegQueryValueExW(hkey, name, NULL, &type, (BYTE *)&val, &size) == ERROR_SUCCESS &&
+++        type == REG_DWORD && size == sizeof(val))
+++        return val;
+++    return fallback;
+++}
+++
+++static void write_dwm_dword(HKEY hkey, const WCHAR *name, DWORD val)
+++{
+++    if (hkey)
+++        RegSetValueExW(hkey, name, 0, REG_DWORD, (const BYTE *)&val, sizeof(val));
+++}
+++
+++static void notify_dwm_update(HWND hwnd)
+++{
+++    if (GetWindowThreadProcessId(hwnd, NULL) == GetCurrentThreadId())
+++        SendMessageW(hwnd, WIN4WINE_WM_DWM_UPDATE, 0, 0);
+++    else
+++        SendNotifyMessageW(hwnd, WIN4WINE_WM_DWM_UPDATE, 0, 0);
+++}
+++
+++static void notify_dwm_color(DWORD color, DWORD balance, BOOL opaque)
+++{
+++    LPARAM lp = MAKELONG((WORD)min(balance, 100u), opaque ? 1 : 0);
+++    HWND desktop = GetDesktopWindow();
+++
+++    if (desktop)
+++        SendNotifyMessageW(desktop, WIN4WINE_WM_DWM_COLOR, color, lp);
+++    SendNotifyMessageW(HWND_BROADCAST, WM_DWMCOLORIZATIONCOLORCHANGED, color, opaque ? 1 : 0);
+++}
+++
+++static short clamp_dwm_coord(int v)
+++{
+++    if (v < -1) return -1;
+++    if (v > 32767) return 32767;
+++    return (short)v;
+++}
+++
++ /* Windows 7's shell and programs in win4wine's session: as on Windows 7
++  * Basic, there is no desktop composition, so they choose their basic looks
++  * (the taskbar's window list shows as "BasicMenuMode", not over glass; a
++@@ -66,6 +122,11 @@ HRESULT WINAPI DwmIsCompositionEnabled(BOOL *enabled)
++         return E_INVALIDARG;
++ 
++     *enabled = FALSE;
+++    if (win4wine_composited())
+++    {
+++        *enabled = TRUE;
+++        return S_OK;
+++    }
++     if (win7_basic_process())
++         return S_OK;
++     version.dwOSVersionInfoSize = sizeof(version);
++@@ -90,8 +151,30 @@ HRESULT WINAPI DwmEnableComposition(UINT uCompositionAction)
++  */
++ HRESULT WINAPI DwmExtendFrameIntoClientArea(HWND hwnd, const MARGINS* margins)
++ {
++-    FIXME("(%p, %p) stub\n", hwnd, margins);
+++    TRACE("(%p, %p)\n", hwnd, margins);
+++
+++    if (!win4wine_composited())
+++    {
+++        FIXME("(%p, %p) stub\n", hwnd, margins);
+++        return S_OK;
+++    }
+++    if (!IsWindow(hwnd))
+++        return E_HANDLE;
+++    if (!margins)
+++        return E_INVALIDARG;
++ 
+++    TRACE("(%p, l=%d r=%d t=%d b=%d)\n", hwnd,
+++          margins->cxLeftWidth, margins->cxRightWidth,
+++          margins->cyTopHeight, margins->cyBottomHeight);
+++
+++    SetPropW(hwnd, L"__wine_dwm_margins_lr",
+++             ULongToHandle(MAKELONG((WORD)clamp_dwm_coord(margins->cxLeftWidth),
+++                                    (WORD)clamp_dwm_coord(margins->cxRightWidth))));
+++    SetPropW(hwnd, L"__wine_dwm_margins_tb",
+++             ULongToHandle(MAKELONG((WORD)clamp_dwm_coord(margins->cyTopHeight),
+++                                    (WORD)clamp_dwm_coord(margins->cyBottomHeight))));
+++    SetPropW(hwnd, L"__wine_dwm_margins_set", (HANDLE)1);
+++    notify_dwm_update(hwnd);
++     return S_OK;
++ }
++ 
++@@ -100,9 +183,23 @@ HRESULT WINAPI DwmExtendFrameIntoClientArea(HWND hwnd, const MARGINS* margins)
++  */
++ HRESULT WINAPI DwmGetColorizationColor(DWORD *colorization, BOOL *opaque_blend)
++ {
++-    FIXME("(%p, %p) stub\n", colorization, opaque_blend);
+++    HKEY hkey = NULL;
++ 
++-    return E_NOTIMPL;
+++    TRACE("(%p, %p)\n", colorization, opaque_blend);
+++
+++    if (!win4wine_composited())
+++    {
+++        FIXME("(%p, %p) stub\n", colorization, opaque_blend);
+++        return E_NOTIMPL;
+++    }
+++    if (!colorization || !opaque_blend)
+++        return E_INVALIDARG;
+++
+++    RegOpenKeyExW(HKEY_CURRENT_USER, dwm_reg_keyW, 0, KEY_READ, &hkey);
+++    *colorization = read_dwm_dword(hkey, L"ColorizationColor", 0x6b74b8fc);
+++    *opaque_blend = read_dwm_dword(hkey, L"ColorizationOpaqueBlend", 0) != 0;
+++    if (hkey) RegCloseKey(hkey);
+++    return S_OK;
++ }
++ 
++ /**********************************************************************
++@@ -124,6 +221,16 @@ HRESULT WINAPI DwmSetWindowAttribute(HWND hwnd, DWORD attributenum, LPCVOID attr
++ {
++     static BOOL once;
++ 
+++    if (win4wine_composited() && attributenum == DWMWA_NCRENDERING_POLICY &&
+++        attribute && size >= sizeof(DWORD) && IsWindow(hwnd))
+++    {
+++        DWORD policy = *(const DWORD *)attribute;
+++        TRACE("(%p, DWMWA_NCRENDERING_POLICY, %lu)\n", hwnd, policy);
+++        SetPropW(hwnd, L"__wine_dwm_ncrp", ULongToHandle(policy));
+++        notify_dwm_update(hwnd);
+++        return S_OK;
+++    }
+++
++     if (!once++) FIXME("(%p, %lx, %p, %lx) stub\n", hwnd, attributenum, attribute, size);
++ 
++     return S_OK;
++@@ -184,9 +291,61 @@ HRESULT WINAPI DwmGetGraphicsStreamTransformHint(UINT uIndex, MilMatrix3x2D *pTr
++  */
++ HRESULT WINAPI DwmEnableBlurBehindWindow(HWND hWnd, const DWM_BLURBEHIND *pBlurBuf)
++ {
++-    FIXME("%p %p\n", hWnd, pBlurBuf);
+++    DWORD flags = 0;
+++    RECT rc = {0};
++ 
++-    return E_NOTIMPL;
+++    TRACE("(%p, %p)\n", hWnd, pBlurBuf);
+++
+++    if (!win4wine_composited())
+++    {
+++        FIXME("%p %p\n", hWnd, pBlurBuf);
+++        return E_NOTIMPL;
+++    }
+++    if (!IsWindow(hWnd))
+++        return E_HANDLE;
+++    if (!pBlurBuf)
+++        return E_INVALIDARG;
+++
+++    if (pBlurBuf->dwFlags & (DWM_BB_ENABLE | DWM_BB_BLURREGION))
+++    {
+++        DWORD prev = HandleToULong(GetPropW(hWnd, L"__wine_dwm_blur_flags"));
+++        BOOL enabled = (pBlurBuf->dwFlags & DWM_BB_ENABLE) ? (pBlurBuf->fEnable != 0) : (prev != 0);
+++
+++        if (!enabled)
+++        {
+++            flags = 0;
+++        }
+++        else if ((pBlurBuf->dwFlags & DWM_BB_BLURREGION) && pBlurBuf->hRgnBlur)
+++        {
+++            int rgn_type = GetRgnBox(pBlurBuf->hRgnBlur, &rc);
+++            if (rgn_type == NULLREGION || rgn_type == ERROR)
+++                flags = 1;
+++            else
+++                flags = 2;
+++        }
+++        else if (pBlurBuf->dwFlags & DWM_BB_BLURREGION)
+++        {
+++            flags = 1;
+++        }
+++        else
+++        {
+++            flags = (prev == 2) ? 2 : 1;
+++            if (flags == 2)
+++            {
+++                DWORD lt = HandleToULong(GetPropW(hWnd, L"__wine_dwm_blur_lt"));
+++                DWORD rb = HandleToULong(GetPropW(hWnd, L"__wine_dwm_blur_rb"));
+++                SetRect(&rc, (short)LOWORD(lt), (short)HIWORD(lt), (short)LOWORD(rb), (short)HIWORD(rb));
+++            }
+++        }
+++        TRACE("(%p, enable=%d flags=%lu rect=%s)\n", hWnd, enabled, flags, wine_dbgstr_rect(&rc));
+++        SetPropW(hWnd, L"__wine_dwm_blur_flags", ULongToHandle(flags));
+++        SetPropW(hWnd, L"__wine_dwm_blur_lt",
+++                 ULongToHandle(MAKELONG((WORD)clamp_dwm_coord(rc.left), (WORD)clamp_dwm_coord(rc.top))));
+++        SetPropW(hWnd, L"__wine_dwm_blur_rb",
+++                 ULongToHandle(MAKELONG((WORD)clamp_dwm_coord(rc.right), (WORD)clamp_dwm_coord(rc.bottom))));
+++        notify_dwm_update(hWnd);
+++    }
+++    return S_OK;
++ }
++ 
++ /**********************************************************************
++@@ -217,6 +376,20 @@ HRESULT WINAPI DwmGetWindowAttribute(HWND hwnd, DWORD attribute, PVOID pv_attrib
++         return E_HANDLE;
++ 
++     switch (attribute) {
+++    case DWMWA_NCRENDERING_ENABLED:
+++    {
+++        BOOL *val = (BOOL *)pv_attribute;
+++        DWORD ncrp;
+++
+++        if (!val)
+++            return E_INVALIDARG;
+++        if (size < sizeof(*val))
+++            return E_NOT_SUFFICIENT_BUFFER;
+++        ncrp = HandleToULong(GetPropW(hwnd, L"__wine_dwm_ncrp"));
+++        *val = win4wine_composited() && !(GetWindowLongW(hwnd, GWL_STYLE) & WS_CHILD) && ncrp != DWMNCRP_DISABLED;
+++        hr = S_OK;
+++        break;
+++    }
++     case DWMWA_EXTENDED_FRAME_BOUNDS:
++     {
++         RECT *rect = (RECT *)pv_attribute;
++@@ -403,17 +576,95 @@ HRESULT WINAPI DwmpIsCompositionCapable(void *reserved, BOOL *capable)
++ 
++     if (!capable)
++         return E_INVALIDARG;
++-    *capable = FALSE;
+++    *capable = win4wine_composited();
++     return S_OK;
++ }
++ 
++ /**********************************************************************
++- *           DwmpGetColorizationParameters         (DWMAPI.@)
+++ *           DwmpSetColorizationColor         (DWMAPI.104)
++  */
++-HRESULT WINAPI DwmpGetColorizationParameters(void *params)
+++HRESULT WINAPI DwmpSetColorizationColor(DWORD color, DWORD opaque_blend, DWORD flags)
++ {
++-    FIXME("(%p) stub\n", params);
++-    return E_NOTIMPL;
+++    HKEY hkey = NULL;
+++    DWORD balance = 45;
+++
+++    TRACE("(%#lx, %lu, %#lx)\n", color, opaque_blend, flags);
+++
+++    if (!win4wine_composited())
+++        return E_NOTIMPL;
+++
+++    if (RegCreateKeyExW(HKEY_CURRENT_USER, dwm_reg_keyW, 0, NULL, 0, KEY_READ | KEY_WRITE, NULL, &hkey, NULL) == ERROR_SUCCESS)
+++    {
+++        balance = read_dwm_dword(hkey, L"ColorizationColorBalance", 45);
+++        write_dwm_dword(hkey, L"ColorizationColor", color);
+++        write_dwm_dword(hkey, L"ColorizationOpaqueBlend", opaque_blend ? 1 : 0);
+++        RegCloseKey(hkey);
+++    }
+++    notify_dwm_color(color, balance, opaque_blend != 0);
+++    return S_OK;
+++}
+++
+++/**********************************************************************
+++ *           DwmpGetColorizationParameters         (DWMAPI.127)
+++ */
+++HRESULT WINAPI DwmpGetColorizationParameters(void *ptr)
+++{
+++    struct dwm_colorization_params *params = ptr;
+++    HKEY hkey = NULL;
+++
+++    TRACE("(%p)\n", params);
+++
+++    if (!win4wine_composited())
+++    {
+++        FIXME("(%p) stub\n", params);
+++        return E_NOTIMPL;
+++    }
+++    if (!params)
+++        return E_INVALIDARG;
+++
+++    RegOpenKeyExW(HKEY_CURRENT_USER, dwm_reg_keyW, 0, KEY_READ, &hkey);
+++    params->color = read_dwm_dword(hkey, L"ColorizationColor", 0x6b74b8fc);
+++    params->afterglow = read_dwm_dword(hkey, L"ColorizationAfterglow", params->color);
+++    params->color_balance = read_dwm_dword(hkey, L"ColorizationColorBalance", 45);
+++    params->afterglow_balance = read_dwm_dword(hkey, L"ColorizationAfterglowBalance", 43);
+++    params->blur_balance = read_dwm_dword(hkey, L"ColorizationBlurBalance", 49);
+++    params->glass_reflection_intensity = read_dwm_dword(hkey, L"ColorizationGlassReflectionIntensity", 50);
+++    params->opaque_blend = read_dwm_dword(hkey, L"ColorizationOpaqueBlend", 0) != 0;
+++    if (hkey) RegCloseKey(hkey);
+++    return S_OK;
+++}
+++
+++/**********************************************************************
+++ *           DwmpSetColorizationParameters         (DWMAPI.131)
+++ */
+++HRESULT WINAPI DwmpSetColorizationParameters(const void *ptr, BOOL unknown)
+++{
+++    const struct dwm_colorization_params *params = ptr;
+++    HKEY hkey = NULL;
+++
+++    TRACE("(%p, %d)\n", params, unknown);
+++
+++    if (!win4wine_composited())
+++    {
+++        FIXME("(%p, %d) stub\n", params, unknown);
+++        return E_NOTIMPL;
+++    }
+++    if (!params)
+++        return E_INVALIDARG;
+++
+++    if (RegCreateKeyExW(HKEY_CURRENT_USER, dwm_reg_keyW, 0, NULL, 0, KEY_WRITE, NULL, &hkey, NULL) == ERROR_SUCCESS)
+++    {
+++        write_dwm_dword(hkey, L"ColorizationColor", params->color);
+++        write_dwm_dword(hkey, L"ColorizationAfterglow", params->afterglow);
+++        write_dwm_dword(hkey, L"ColorizationColorBalance", params->color_balance);
+++        write_dwm_dword(hkey, L"ColorizationAfterglowBalance", params->afterglow_balance);
+++        write_dwm_dword(hkey, L"ColorizationBlurBalance", params->blur_balance);
+++        write_dwm_dword(hkey, L"ColorizationGlassReflectionIntensity", params->glass_reflection_intensity);
+++        write_dwm_dword(hkey, L"ColorizationOpaqueBlend", params->opaque_blend ? 1 : 0);
+++        RegCloseKey(hkey);
+++    }
+++    notify_dwm_color(params->color, params->color_balance, params->opaque_blend != 0);
+++    return S_OK;
++ }
++ 
++ /**********************************************************************
++@@ -431,6 +682,39 @@ HRESULT WINAPI DwmpActivateLivePreview(void)
++     return S_OK;
++ }
++ 
+++struct dwm_global_state
+++{
+++    DWORD size;
+++    DWORD flags;
+++    DWORD colorization_enabled;
+++    DWORD transparency_enabled;
+++    DWORD glass_policy;
+++};
+++
+++/**********************************************************************
+++ *           DwmpGetGlobalState         (DWMAPI.107)
+++ */
+++HRESULT WINAPI DwmpGetGlobalState(void *ptr)
+++{
+++    struct dwm_global_state *st = ptr;
+++    TRACE("(%p)\n", st);
+++    if (!st || st->size < sizeof(*st))
+++        return E_INVALIDARG;
+++    if (win4wine_composited())
+++    {
+++        st->colorization_enabled = 1;
+++        st->transparency_enabled = 1;
+++        st->glass_policy = 1;
+++    }
+++    else
+++    {
+++        st->colorization_enabled = 0;
+++        st->transparency_enabled = 0;
+++        st->glass_policy = 0;
+++    }
+++    return S_OK;
+++}
+++
++ /**********************************************************************
++  *           DwmpRestartComposition         (DWMAPI.103)
++  *           DwmpSetAssessmentUsage         (DWMAPI.120)
++diff --git a/dlls/uxtheme/draw.c b/dlls/uxtheme/draw.c
++index 2153fec..54c3c6a 100644
++--- a/dlls/uxtheme/draw.c
+++++ b/dlls/uxtheme/draw.c
++@@ -397,6 +397,8 @@ static PTHEME_PROPERTY UXTHEME_SelectImage(HTHEME hTheme, int iPartId, int iStat
++     if (!tp)
++         tp = MSSTYLES_FindProperty(hTheme, iPartId, iStateId, TMT_FILENAME,
++                                    glyph ? TMT_GLYPHIMAGEFILE : TMT_IMAGEFILE);
+++    if (!tp && !glyph && MSSTYLES_FindProperty(hTheme, iPartId, iStateId, TMT_RECT, TMT_ATLASRECT))
+++        tp = MSSTYLES_FindProperty(hTheme, 0, 0, TMT_DISKSTREAM, TMT_DISKSTREAM);
++     return tp;
++ }
++ 
++@@ -436,6 +438,19 @@ static HRESULT UXTHEME_LoadImage(HTHEME hTheme, int iPartId, int iStateId, const
++ 
++     if(imagecount < 1) imagecount = 1;
++ 
+++    {
+++        RECT atlas_rect;
+++        if (SUCCEEDED(GetThemeRect(hTheme, iPartId, iStateId, TMT_ATLASRECT, &atlas_rect)))
+++        {
+++            int height = (atlas_rect.bottom - atlas_rect.top) / imagecount;
+++            bmpRect->left = atlas_rect.left;
+++            bmpRect->right = atlas_rect.right;
+++            bmpRect->top = atlas_rect.top + imagenum * height;
+++            bmpRect->bottom = bmpRect->top + height;
+++            return S_OK;
+++        }
+++    }
+++
++     if(imagelayout == IL_VERTICAL) {
++         int height = bmp.bmHeight/imagecount;
++         bmpRect->left = 0;
++@@ -1309,6 +1324,18 @@ static BOOL draw_sized_part(HTHEME theme, HDC hdc, int part, int state, const RE
++     if (image->left < 0 || image->top < 0 || image->right > dib.dsBm.bmWidth || image->bottom > dib.dsBm.bmHeight)
++         return FALSE;
++     if (FAILED(GetThemeMargins(theme, hdc, part, state, TMT_SIZINGMARGINS, NULL, &sm))) memset(&sm, 0, sizeof(sm));
+++    /* DWMWindow horizontal frame pieces encode corner widths via content margins (or 8px for bottom). */
+++    if (!sm.cxLeftWidth && !sm.cxRightWidth && sm.cyTopHeight > 0 && sm.cyBottomHeight > 0 &&
+++        src_width >= 17 && MSSTYLES_FindProperty(theme, part, state, TMT_RECT, TMT_ATLASRECT))
+++    {
+++        MARGINS cm = {0};
+++        int corner = 8;
+++        if (SUCCEEDED(GetThemeMargins(theme, hdc, part, state, TMT_CONTENTMARGINS, NULL, &cm)) &&
+++            cm.cxLeftWidth > 0 && cm.cxLeftWidth * 2 < src_width)
+++            corner = cm.cxLeftWidth;
+++        if (corner * 2 < src_width)
+++            sm.cxLeftWidth = sm.cxRightWidth = corner;
+++    }
++     if (sm.cxLeftWidth < 0 || sm.cxRightWidth < 0 || sm.cyTopHeight < 0 || sm.cyBottomHeight < 0 ||
++         sm.cxLeftWidth + sm.cxRightWidth > src_width || sm.cyTopHeight + sm.cyBottomHeight > src_height)
++         return FALSE;
++@@ -1778,7 +1805,9 @@ HRESULT WINAPI DrawThemeBackgroundEx(HTHEME hTheme, HDC hdc, int iPartId,
++     if(!hTheme)
++         return E_HANDLE;
++ 
++-    GetThemeEnumValue(hTheme, iPartId, iStateId, TMT_BGTYPE, &bgtype);
+++    if (FAILED(GetThemeEnumValue(hTheme, iPartId, iStateId, TMT_BGTYPE, &bgtype)) &&
+++        MSSTYLES_FindProperty(hTheme, iPartId, iStateId, TMT_RECT, TMT_ATLASRECT))
+++        bgtype = BT_IMAGEFILE;
++     if (bgtype == BT_NONE) return S_OK;
++ 
++     /* Ensure we have a DTBGOPTS structure available, simplifies some of the code */
++@@ -2532,43 +2561,180 @@ static DWORD *dib_row(const DIBSECTION *dib, int y)
++ }
++ 
++ static void draw_composited_text(HDC hdc, const WCHAR *text, int count, DWORD flags, RECT *rect,
++-                                 const DTTOPTS *options)
+++                                 const DTTOPTS *options, COLORREF text_color)
++ {
++-    DIBSECTION dib;
++-    RECT area = *rect;
++-    DWORD *before;
++-    int x, y, width, height;
+++    int glow = (options && (options->dwFlags & DTT_GLOWSIZE) && options->iGlowSize > 0)
+++        ? min(options->iGlowSize, 10) : 0;
++ 
++-    if (GetObjectW(GetCurrentObject(hdc, OBJ_BITMAP), sizeof(dib), &dib) != sizeof(dib) ||
++-        dib.dsBm.bmBitsPixel != 32 || !dib.dsBm.bmBits)
+++    /* For standard text (no custom callback), render white-on-black coverage into a
+++     * temporary 32-bit DIB so black text on transparent glass and soft DTT_GLOWSIZE
+++     * halos both composite with true 8-bit premultiplied alpha. */
+++    if (!(options && (options->dwFlags & DTT_CALLBACK)) && GetMapMode(hdc) == MM_TEXT)
++     {
++-        draw_text_or_callback(hdc, text, count, flags, rect, options);
++-        return;
+++        int w = rect->right - rect->left, h = rect->bottom - rect->top;
+++        int pad = glow ? min(glow, 8) : 0;
+++        int bw = w + 2 * pad, bh = h + 2 * pad;
+++
+++        if (w > 0 && h > 0 && bw <= 4096 && bh <= 4096)
+++        {
+++            BITMAPINFO info = {{sizeof(info.bmiHeader)}};
+++            BLENDFUNCTION blend = {AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+++            DWORD *mask_bits = NULL, *out_bits = NULL;
+++            HDC mask_dc = CreateCompatibleDC(hdc), out_dc = CreateCompatibleDC(hdc);
+++            HBITMAP mask_bmp, out_bmp;
+++
+++            info.bmiHeader.biWidth = bw;
+++            info.bmiHeader.biHeight = -bh;
+++            info.bmiHeader.biPlanes = 1;
+++            info.bmiHeader.biBitCount = 32;
+++            mask_bmp = mask_dc ? CreateDIBSection(mask_dc, &info, DIB_RGB_COLORS, (void **)&mask_bits, NULL, 0) : NULL;
+++            out_bmp = out_dc ? CreateDIBSection(out_dc, &info, DIB_RGB_COLORS, (void **)&out_bits, NULL, 0) : NULL;
+++            if (mask_bmp && out_bmp)
+++            {
+++                HGDIOBJ old_m = SelectObject(mask_dc, mask_bmp);
+++                HGDIOBJ old_o = SelectObject(out_dc, out_bmp);
+++                HGDIOBJ old_f = SelectObject(mask_dc, GetCurrentObject(hdc, OBJ_FONT));
+++                RECT local = {pad, pad, pad + w, pad + h};
+++                BYTE *cov = calloc((size_t)bw * bh, 1);
+++                BYTE *tmp = glow ? calloc((size_t)bw * bh, 1) : NULL;
+++                int tr = GetRValue(text_color), tg = GetGValue(text_color), tb = GetBValue(text_color);
+++                int x, y;
+++
+++                memset(mask_bits, 0, (size_t)bw * bh * 4);
+++                memset(out_bits, 0, (size_t)bw * bh * 4);
+++                SetBkMode(mask_dc, TRANSPARENT);
+++                SetTextColor(mask_dc, RGB(255, 255, 255));
+++                DrawTextW(mask_dc, text, count, &local, flags);
+++                GdiFlush();
+++
+++                if (cov)
+++                {
+++                    for (y = 0; y < bh; y++)
+++                    {
+++                        const DWORD *src = mask_bits + y * bw;
+++                        BYTE *dst = cov + y * bw;
+++                        for (x = 0; x < bw; x++)
+++                        {
+++                            DWORD p = src[x];
+++                            dst[x] = (BYTE)((((p >> 16) & 0xff) + ((p >> 8) & 0xff) + (p & 0xff) + 1) / 3);
+++                        }
+++                    }
+++                    if (glow && tmp)
+++                    {
+++                        int r = max(2, min(glow / 2 + 1, 6));
+++                        int span = 2 * r + 1;
+++                        /* Separable 2-pass box blur for soft white Windows 7 Aero text glow */
+++                        for (y = 0; y < bh; y++)
+++                        {
+++                            const BYTE *row = cov + y * bw;
+++                            BYTE *trow = tmp + y * bw;
+++                            int sum = 0;
+++                            for (x = -r; x <= r; x++)
+++                                sum += row[x < 0 ? 0 : (x >= bw ? bw - 1 : x)];
+++                            for (x = 0; x < bw; x++)
+++                            {
+++                                trow[x] = (BYTE)(sum / span);
+++                                sum -= row[x - r < 0 ? 0 : x - r];
+++                                sum += row[x + r + 1 >= bw ? bw - 1 : x + r + 1];
+++                            }
+++                        }
+++                        for (x = 0; x < bw; x++)
+++                        {
+++                            int sum = 0;
+++                            for (y = -r; y <= r; y++)
+++                                sum += tmp[(y < 0 ? 0 : (y >= bh ? bh - 1 : y)) * bw + x];
+++                            for (y = 0; y < bh; y++)
+++                            {
+++                                int ga = (sum / span) * 260 / 100;
+++                                if (ga > 210) ga = 210;
+++                                out_bits[y * bw + x] = ((DWORD)ga << 24) | ((DWORD)ga << 16) | ((DWORD)ga << 8) | (DWORD)ga;
+++                                sum -= tmp[(y - r < 0 ? 0 : y - r) * bw + x];
+++                                sum += tmp[(y + r + 1 >= bh ? bh - 1 : y + r + 1) * bw + x];
+++                            }
+++                        }
+++                    }
+++                    for (y = 0; y < bh; y++)
+++                    {
+++                        DWORD *orow = out_bits + y * bw;
+++                        const BYTE *crow = cov + y * bw;
+++                        for (x = 0; x < bw; x++)
+++                        {
+++                            int ca = crow[x];
+++                            if (!ca) continue;
+++                            if (ca == 255)
+++                            {
+++                                orow[x] = 0xff000000u | ((DWORD)tr << 16) | ((DWORD)tg << 8) | (DWORD)tb;
+++                            }
+++                            else
+++                            {
+++                                DWORD bg = orow[x];
+++                                int ba = (bg >> 24) & 0xff, br = (bg >> 16) & 0xff, bgc = (bg >> 8) & 0xff, bb = bg & 0xff;
+++                                int inv = 255 - ca;
+++                                int oa = ca + (ba * inv + 127) / 255;
+++                                int or_ = (tr * ca + br * inv + 127) / 255;
+++                                int og = (tg * ca + bgc * inv + 127) / 255;
+++                                int ob = (tb * ca + bb * inv + 127) / 255;
+++                                orow[x] = ((DWORD)oa << 24) | ((DWORD)or_ << 16) | ((DWORD)og << 8) | (DWORD)ob;
+++                            }
+++                        }
+++                    }
+++                    GdiAlphaBlend(hdc, rect->left - pad, rect->top - pad, bw, bh, out_dc, 0, 0, bw, bh, blend);
+++                }
+++                free(tmp);
+++                free(cov);
+++                SelectObject(mask_dc, old_f);
+++                SelectObject(mask_dc, old_m);
+++                SelectObject(out_dc, old_o);
+++                DeleteObject(mask_bmp);
+++                DeleteObject(out_bmp);
+++                DeleteDC(mask_dc);
+++                DeleteDC(out_dc);
+++                return;
+++            }
+++            if (mask_bmp) DeleteObject(mask_bmp);
+++            if (out_bmp) DeleteObject(out_bmp);
+++            if (mask_dc) DeleteDC(mask_dc);
+++            if (out_dc) DeleteDC(out_dc);
+++        }
++     }
++-    LPtoDP(hdc, (POINT *)&area, 2);
++-    area.left = max(area.left, 0);
++-    area.top = max(area.top, 0);
++-    area.right = min(area.right, dib.dsBm.bmWidth);
++-    area.bottom = min(area.bottom, dib.dsBm.bmHeight);
++-    width = area.right - area.left;
++-    height = area.bottom - area.top;
++-    if (width <= 0 || height <= 0 || !(before = malloc(width * height * sizeof(DWORD))))
+++
++     {
+++        DIBSECTION dib;
+++        RECT area = *rect;
+++        DWORD *before;
+++        int x, y, width, height;
+++
+++        if (GetObjectW(GetCurrentObject(hdc, OBJ_BITMAP), sizeof(dib), &dib) != sizeof(dib) ||
+++            dib.dsBm.bmBitsPixel != 32 || !dib.dsBm.bmBits)
+++        {
+++            draw_text_or_callback(hdc, text, count, flags, rect, options);
+++            return;
+++        }
+++        LPtoDP(hdc, (POINT *)&area, 2);
+++        area.left = max(area.left, 0);
+++        area.top = max(area.top, 0);
+++        area.right = min(area.right, dib.dsBm.bmWidth);
+++        area.bottom = min(area.bottom, dib.dsBm.bmHeight);
+++        width = area.right - area.left;
+++        height = area.bottom - area.top;
+++        if (width <= 0 || height <= 0 || !(before = malloc(width * height * sizeof(DWORD))))
+++        {
+++            draw_text_or_callback(hdc, text, count, flags, rect, options);
+++            return;
+++        }
+++        GdiFlush();
+++        for (y = 0; y < height; y++)
+++            memcpy(before + y * width, dib_row(&dib, area.top + y) + area.left, width * sizeof(DWORD));
++         draw_text_or_callback(hdc, text, count, flags, rect, options);
++-        return;
++-    }
++-    GdiFlush();
++-    for (y = 0; y < height; y++)
++-        memcpy(before + y * width, dib_row(&dib, area.top + y) + area.left, width * sizeof(DWORD));
++-    draw_text_or_callback(hdc, text, count, flags, rect, options);
++-    GdiFlush();
++-    for (y = 0; y < height; y++)
++-    {
++-        DWORD *row = dib_row(&dib, area.top + y) + area.left;
++-        for (x = 0; x < width; x++)
++-            if ((row[x] & 0xffffff) != (before[y * width + x] & 0xffffff)) row[x] |= 0xff000000;
+++        GdiFlush();
+++        for (y = 0; y < height; y++)
+++        {
+++            DWORD *row = dib_row(&dib, area.top + y) + area.left;
+++            for (x = 0; x < width; x++)
+++                if ((row[x] & 0xffffff) != (before[y * width + x] & 0xffffff)) row[x] |= 0xff000000;
+++        }
+++        free(before);
++     }
++-    free(before);
++ }
++ 
++ /***********************************************************************
++@@ -2593,7 +2759,7 @@ HRESULT WINAPI DrawThemeTextEx(HTHEME hTheme, HDC hdc, int iPartId, int iStateId
++         return E_HANDLE;
++ 
++     if(options) {
++-        if(options->dwFlags & ~(DTT_TEXTCOLOR | DTT_FONTPROP | DTT_CALLBACK | DTT_COMPOSITED))
+++        if(options->dwFlags & ~(DTT_TEXTCOLOR | DTT_FONTPROP | DTT_CALLBACK | DTT_COMPOSITED | DTT_GLOWSIZE))
++             FIXME("unsupported flags 0x%08lx\n", options->dwFlags);
++         if(options->dwFlags & DTT_FONTPROP)
++             fontProp = options->iFontPropId;
++@@ -2644,7 +2810,7 @@ HRESULT WINAPI DrawThemeTextEx(HTHEME hTheme, HDC hdc, int iPartId, int iStateId
++             draw_continuous_shadow(hdc, pszText, iCharCount, flags, rect, offset, shadow_color);
++     }
++     if (options && (options->dwFlags & DTT_COMPOSITED) && !(flags & DT_CALCRECT))
++-        draw_composited_text(hdc, pszText, iCharCount, flags, rect, options);
+++        draw_composited_text(hdc, pszText, iCharCount, flags, rect, options, textColor);
++     else
++         draw_text_or_callback(hdc, pszText, iCharCount, flags, rect, options);
++     SetBkMode(hdc, oldBkMode);
++diff --git a/dlls/uxtheme/msstyles.c b/dlls/uxtheme/msstyles.c
++index f00cf53..6ac82a1 100644
++--- a/dlls/uxtheme/msstyles.c
+++++ b/dlls/uxtheme/msstyles.c
++@@ -2188,7 +2188,11 @@ static BOOL format_v4_value(PTHEME_FILE tf, const struct v4_record *rec, const B
++             swprintf(buffer, count, L"IMAGE#%d", rec->resource);
++             return TRUE;
++         }
++-        if (rec->type == TMT_DISKSTREAM) return FALSE;
+++        if (rec->type == TMT_DISKSTREAM)
+++        {
+++            swprintf(buffer, count, L"STREAM#%d", rec->resource);
+++            return TRUE;
+++        }
++         if (tf->strings && LoadStringW(tf->strings, rec->resource, buffer, count) > 0) return TRUE;
++         return LoadStringW(tf->hTheme, rec->resource, buffer, count) > 0;
++     }
++@@ -2458,10 +2462,13 @@ static HBITMAP load_png_image(HMODULE module, LPCWSTR name)
++     void *bits;
++     UINT width, height;
++     DWORD size;
+++    const WCHAR *res_type = L"IMAGE";
++     int id;
++ 
++-    if (wcsncmp(name, L"IMAGE#", 6) || !(id = wcstol(name + 6, NULL, 10))) return NULL;
++-    if (!(data = find_v4_resource(module, L"IMAGE", MAKEINTRESOURCEW(id), &size))) return NULL;
+++    if (!wcsncmp(name, L"IMAGE#", 6)) id = wcstol(name + 6, NULL, 10);
+++    else if (!wcsncmp(name, L"STREAM#", 7)) { res_type = L"STREAM"; id = wcstol(name + 7, NULL, 10); }
+++    else return NULL;
+++    if (!id || !(data = find_v4_resource(module, res_type, MAKEINTRESOURCEW(id), &size))) return NULL;
++     if (FAILED(WICCreateImagingFactory_Proxy(WINCODEC_SDK_VERSION, &factory))) return NULL;
++     if (SUCCEEDED(IWICImagingFactory_CreateStream(factory, &stream)) &&
++         SUCCEEDED(IWICStream_InitializeFromMemory(stream, (BYTE *)data, size)) &&
++@@ -2476,11 +2483,27 @@ static HBITMAP load_png_image(HMODULE module, LPCWSTR name)
++         info.bmiHeader.biPlanes = 1;
++         info.bmiHeader.biBitCount = 32;
++         info.bmiHeader.biCompression = BI_RGB;
++-        if ((bitmap = CreateDIBSection(NULL, &info, DIB_RGB_COLORS, &bits, NULL, 0)) &&
++-            FAILED(IWICBitmapSource_CopyPixels(source, NULL, width * 4, width * height * 4, bits)))
+++        if ((bitmap = CreateDIBSection(NULL, &info, DIB_RGB_COLORS, &bits, NULL, 0)))
++         {
++-            DeleteObject(bitmap);
++-            bitmap = NULL;
+++            if (FAILED(IWICBitmapSource_CopyPixels(source, NULL, width * 4, width * height * 4, bits)))
+++            {
+++                DeleteObject(bitmap);
+++                bitmap = NULL;
+++            }
+++            else if (!wcscmp(res_type, L"STREAM"))
+++            {
+++                /* Format 4 DISKSTREAM atlases (DWMWindow) are stored with straight alpha,
+++                 * unlike IMAGE# resources which are already premultiplied. */
+++                BYTE *p = bits;
+++                UINT n = width * height;
+++                while (n--)
+++                {
+++                    p[0] = (BYTE)((p[0] * p[3] + 127) / 255);
+++                    p[1] = (BYTE)((p[1] * p[3] + 127) / 255);
+++                    p[2] = (BYTE)((p[2] * p[3] + 127) / 255);
+++                    p += 4;
+++                }
+++            }
++         }
++     }
++     if (source) IWICBitmapSource_Release(source);
++diff --git a/dlls/uxtheme/system.c b/dlls/uxtheme/system.c
++index b394bf9..5ff30b9 100644
++--- a/dlls/uxtheme/system.c
+++++ b/dlls/uxtheme/system.c
++@@ -797,6 +797,13 @@ BOOL WINAPI IsThemeActive(void)
++ */
++ BOOL WINAPI IsCompositionActive(void)
++ {
+++    TRACE("\n");
+++    if (win4wine_composited())
+++    {
+++        SetLastError(ERROR_SUCCESS);
+++        return bThemeActive;
+++    }
+++
++     FIXME(": stub\n");
++ 
++     SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
++diff --git a/dlls/uxtheme/window.c b/dlls/uxtheme/window.c
++index 1e34a49..3664a86 100644
++--- a/dlls/uxtheme/window.c
+++++ b/dlls/uxtheme/window.c
++@@ -34,6 +34,8 @@ static BOOL themed_tool_window(DWORD exstyle);
++ BOOL WINAPI Win4WineDrawNonClient(HWND hwnd, HDC target);
++ static BOOL draw_non_client(HWND hwnd, HDC target, BOOL paint);
++ static BOOL themed_frame(HWND hwnd);
+++static BOOL dwm_composited_frame(HWND hwnd);
+++static void sync_dwm_frame_prop(HWND hwnd, BOOL enabled, int left, int right, int top, int bottom);
++ 
++ struct caption_region
++ {
++@@ -556,6 +558,154 @@ static BOOL themed_frame(HWND hwnd)
++     return !has_classic_frame(hwnd) && IsThemeActive();
++ }
++ 
+++static BOOL dwm_composited_frame(HWND hwnd)
+++{
+++    return win4wine_composited() && themed_frame(hwnd) && MSSTYLES_ActiveThemeFormat4();
+++}
+++
+++static void sync_dwm_frame_prop(HWND hwnd, BOOL enabled, int left, int right, int top, int bottom)
+++{
+++    DWORD old_lr = HandleToULong(GetPropW(hwnd, L"__wine_dwm_frame_lr"));
+++    DWORD old_tb = HandleToULong(GetPropW(hwnd, L"__wine_dwm_frame_tb"));
+++    BOOL had = GetPropW(hwnd, L"__wine_dwm_frame") != NULL;
+++    DWORD new_lr = enabled ? MAKELONG((WORD)max(0, left), (WORD)max(0, right)) : 0;
+++    DWORD new_tb = enabled ? MAKELONG((WORD)max(0, top), (WORD)max(0, bottom)) : 0;
+++
+++    if (!win4wine_composited()) return;
+++    if (enabled == had && (!enabled || (old_lr == new_lr && old_tb == new_tb))) return;
+++    if (enabled)
+++    {
+++        SetPropW(hwnd, L"__wine_dwm_frame", (HANDLE)1);
+++        SetPropW(hwnd, L"__wine_dwm_frame_lr", ULongToHandle(new_lr));
+++        SetPropW(hwnd, L"__wine_dwm_frame_tb", ULongToHandle(new_tb));
+++    }
+++    else
+++    {
+++        RemovePropW(hwnd, L"__wine_dwm_frame");
+++        RemovePropW(hwnd, L"__wine_dwm_frame_lr");
+++        RemovePropW(hwnd, L"__wine_dwm_frame_tb");
+++    }
+++    if (GetWindowThreadProcessId(hwnd, NULL) == GetCurrentThreadId())
+++        SendMessageW(hwnd, WIN4WINE_WM_DWM_UPDATE, 0, 0);
+++    else
+++        SendNotifyMessageW(hwnd, WIN4WINE_WM_DWM_UPDATE, 0, 0);
+++}
+++
+++static int dwm_glyph_part(int base_part, UINT dpi)
+++{
+++    if (dpi >= 192) return base_part + 3;
+++    if (dpi >= 144) return base_part + 2;
+++    if (dpi >= 120) return base_part + 1;
+++    return base_part;
+++}
+++
+++static void draw_dwm_button(HTHEME dwm, HDC dc, const RECT *rect, UINT dpi,
+++                            BOOL active, BOOL tool, BOOL lone, int kind, int state)
+++{
+++    int bg_part, glyph_base, glyph_part, glyph_state;
+++    SIZE sz = {0};
+++
+++    if (tool)
+++    {
+++        bg_part = active ? 45 : 46;
+++        glyph_base = 48;
+++    }
+++    else if (kind == 0)
+++    {
+++        bg_part = lone ? (active ? 9 : 10) : (active ? 7 : 8);
+++        glyph_base = 12;
+++    }
+++    else
+++    {
+++        /* p=5/6 has a rounded bottom-left corner (leftmost button: Min, or Help beside Close);
+++         * p=3/4 has square sides (middle button: Max/Restore). */
+++        bg_part = (kind == 2 || kind == 4) ? (active ? 5 : 6) : (active ? 3 : 4);
+++        if (kind == 2) glyph_base = 25;       /* Minimize */
+++        else if (kind == 3) glyph_base = 29;  /* Restore */
+++        else if (kind == 4) glyph_base = 17;  /* Help */
+++        else glyph_base = 21;                 /* Maximize */
+++    }
+++
+++    DrawThemeBackground(dwm, dc, bg_part, state, rect, NULL);
+++    if (state == 2)
+++    {
+++        RECT glow = *rect;
+++        int glow_part = tool ? 47 : (kind == 0 ? 11 : 16);
+++        InflateRect(&glow, MulDiv(6, dpi, 96), MulDiv(6, dpi, 96));
+++        DrawThemeBackground(dwm, dc, glow_part, 1, &glow, NULL);
+++    }
+++
+++    glyph_part = dwm_glyph_part(glyph_base, dpi);
+++    glyph_state = (state == 4) ? 4 : (active ? 1 : 2);
+++    if (SUCCEEDED(GetThemePartSize(dwm, dc, glyph_part, glyph_state, NULL, TS_TRUE, &sz)) &&
+++        sz.cx > 0 && sz.cy > 0)
+++    {
+++        RECT gr;
+++        gr.left = rect->left + ((rect->right - rect->left) - sz.cx) / 2;
+++        gr.top = rect->top + ((rect->bottom - rect->top) - sz.cy) / 2 - 1;
+++        gr.right = gr.left + sz.cx;
+++        gr.bottom = gr.top + sz.cy;
+++        DrawThemeBackground(dwm, dc, glyph_part, glyph_state, &gr, NULL);
+++    }
+++}
+++
+++static void draw_icon_composited(HDC dst, int x, int y, HICON icon, int w, int h)
+++{
+++    BITMAPINFO info = {{sizeof(info.bmiHeader)}};
+++    BLENDFUNCTION blend = {AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+++    DWORD *bits = NULL, *mask_bits = NULL;
+++    HDC mem_dc, mask_dc = NULL;
+++    HBITMAP bmp, mask_bmp = NULL;
+++    BOOL has_alpha = FALSE;
+++    int i, total = w * h;
+++
+++    if (w <= 0 || h <= 0) return;
+++    info.bmiHeader.biWidth = w;
+++    info.bmiHeader.biHeight = -h;
+++    info.bmiHeader.biPlanes = 1;
+++    info.bmiHeader.biBitCount = 32;
+++    mem_dc = CreateCompatibleDC(dst);
+++    bmp = mem_dc ? CreateDIBSection(mem_dc, &info, DIB_RGB_COLORS, (void **)&bits, NULL, 0) : NULL;
+++    if (!bmp)
+++    {
+++        if (mem_dc) DeleteDC(mem_dc);
+++        DrawIconEx(dst, x, y, icon, w, h, 0, NULL, DI_NORMAL);
+++        return;
+++    }
+++    memset(bits, 0, (size_t)total * 4);
+++    SelectObject(mem_dc, bmp);
+++    DrawIconEx(mem_dc, 0, 0, icon, w, h, 0, NULL, DI_NORMAL);
+++    GdiFlush();
+++    for (i = 0; i < total; i++)
+++    {
+++        if (bits[i] & 0xff000000u) { has_alpha = TRUE; break; }
+++    }
+++    if (!has_alpha)
+++    {
+++        mask_dc = CreateCompatibleDC(dst);
+++        mask_bmp = mask_dc ? CreateDIBSection(mask_dc, &info, DIB_RGB_COLORS, (void **)&mask_bits, NULL, 0) : NULL;
+++        if (mask_bmp)
+++        {
+++            memset(mask_bits, 0xff, (size_t)total * 4);
+++            SelectObject(mask_dc, mask_bmp);
+++            DrawIconEx(mask_dc, 0, 0, icon, w, h, 0, NULL, DI_MASK);
+++            GdiFlush();
+++            for (i = 0; i < total; i++)
+++            {
+++                if ((mask_bits[i] & 0xffffffu) == 0)
+++                    bits[i] |= 0xff000000u;
+++                else
+++                    bits[i] = 0;
+++            }
+++            DeleteObject(mask_bmp);
+++        }
+++        if (mask_dc) DeleteDC(mask_dc);
+++    }
+++    GdiAlphaBlend(dst, x, y, w, h, mem_dc, 0, 0, w, h, blend);
+++    DeleteObject(bmp);
+++    DeleteDC(mem_dc);
+++}
+++
++ void WINAPI UXTHEME_NonClientButtonDraw(HWND hwnd, HDC hdc, enum NONCLIENT_BUTTON_TYPE type,
++                                         RECT rect, BOOL down, BOOL grayed)
++ {
++@@ -599,6 +749,33 @@ void WINAPI UXTHEME_NonClientButtonDraw(HWND hwnd, HDC hdc, enum NONCLIENT_BUTTO
++         GetCursorPos(&cursor);
++         hit = SendMessageW(hwnd, WM_NCHITTEST, 0, MAKELPARAM(cursor.x, cursor.y));
++         state = grayed ? CBS_DISABLED : down ? CBS_PUSHED : hit == expected ? CBS_HOT : CBS_NORMAL;
+++        if (dwm_composited_frame(hwnd))
+++        {
+++            HTHEME dwm = OpenThemeDataForDpi(NULL, L"DWMWindow", GetDpiForWindow(hwnd));
+++            if (dwm)
+++            {
+++                DWORD style = GetWindowLongW(hwnd, GWL_STYLE);
+++                BOOL tool = themed_tool_window(GetWindowLongW(hwnd, GWL_EXSTYLE));
+++                BOOL active = caption_active(hwnd);
+++                BOOL lone = !(style & (WS_MINIMIZEBOX | WS_MAXIMIZEBOX)) &&
+++                            !(GetWindowLongW(hwnd, GWL_EXSTYLE) & WS_EX_CONTEXTHELP);
+++                int kind = (type == CAPTION_CLOSE_BUTTON) ? 0 :
+++                           (type == CAPTION_MIN_BUTTON) ? 2 :
+++                           (part == WP_RESTOREBUTTON) ? 3 : 1;
+++                BP_PAINTPARAMS bp = {sizeof(bp), BPPF_ERASE};
+++                HDC memdc = NULL;
+++                HPAINTBUFFER pb = BeginBufferedPaint(hdc, &buttons[index], BPBF_TOPDOWNDIB, &bp, &memdc);
+++                if (pb)
+++                {
+++                    DrawThemeBackground(dwm, memdc, tool ? 54 : 56, active ? 1 : 2, &caption, &buttons[index]);
+++                    draw_dwm_button(dwm, memdc, &buttons[index], GetDpiForWindow(hwnd),
+++                                    active, tool, lone, kind, state);
+++                    EndBufferedPaint(pb, TRUE);
+++                }
+++                CloseThemeData(dwm);
+++                break;
+++            }
+++        }
++         state = caption_button_state(hwnd, theme, part, state);
++         DrawThemeBackground(theme, hdc, part, state, &buttons[index], NULL);
++         break;
++@@ -682,6 +859,29 @@ static void themed_caption_geometry(HWND hwnd, HTHEME theme, RECT *caption, RECT
++         width = GetSystemMetrics(SM_CXSMSIZE) - 4;
++         height = GetSystemMetrics(SM_CYSMSIZE) - 4;
++     }
+++    else if (dwm_composited_frame(hwnd))
+++    {
+++        BOOL maximized = IsZoomed(hwnd) || !!GetPropW(hwnd, L"Win4WineMaximized");
+++        int close_w = MulDiv(49, dpi, 96);
+++        int other_w = MulDiv(27, dpi, 96);
+++        int btn_h = MulDiv(22, dpi, 96);
+++        int top_y = maximized ? max(0, frame_width(style, TRUE) - MulDiv(2, dpi, 96)) : 0;
+++        if (top_y + btn_h > caption->bottom)
+++            top_y = max(0, caption->bottom - btn_h);
+++        buttons[0].right = window.right - border_x + MulDiv(2, dpi, 96);
+++        buttons[0].left = buttons[0].right - close_w;
+++        buttons[0].top = top_y;
+++        buttons[0].bottom = top_y + btn_h;
+++        buttons[1].right = buttons[0].left + MulDiv(2, dpi, 96);
+++        buttons[1].left = buttons[1].right - other_w;
+++        buttons[1].top = top_y;
+++        buttons[1].bottom = top_y + btn_h;
+++        buttons[2].right = buttons[1].left + MulDiv(1, dpi, 96);
+++        buttons[2].left = buttons[2].right - other_w;
+++        buttons[2].top = top_y;
+++        buttons[2].bottom = top_y + btn_h;
+++        return;
+++    }
++     buttons[0].right = window.right - border_x - 2;
++     buttons[0].left = buttons[0].right - width;
++     buttons[0].bottom = caption->bottom - padding;
++@@ -744,7 +944,8 @@ static LRESULT caption_button_hit(HWND hwnd, HTHEME theme, POINT point, LRESULT
++     buttons[0].right = window.right - window.left - border_x;
++     buttons[1].right = buttons[0].left;
++     buttons[2].left -= margin;
++-    buttons[0].top = buttons[1].top = buttons[2].top = border_y;
+++    buttons[0].top = buttons[1].top = buttons[2].top =
+++        dwm_composited_frame(hwnd) && !tool ? MulDiv(2, GetDpiForWindow(hwnd), 96) : border_y;
++     buttons[0].bottom = buttons[1].bottom = buttons[2].bottom = caption.bottom;
++     if (point.y >= border_y + GetSystemMetrics(tool ? SM_CYSMCAPTION : SM_CYCAPTION)) return HTNOWHERE;
++     /* A tool window has only the close button (XP's hit regions are the
++@@ -1018,6 +1219,7 @@ static BOOL draw_non_client(HWND hwnd, HDC target, BOOL paint)
++         UINT flags = DFCS_CAPTIONRESTORE;
++         POINT cursor;
++         int hit;
+++        sync_dwm_frame_prop(hwnd, FALSE, 0, 0, 0, 0);
++         if (!target) caption_region_update(hwnd, NULL, NULL, FALSE, FALSE);
++         if (!paint || !GetPropW(hwnd, L"Win4WineMaximized") || !(style & WS_MAXIMIZEBOX)) return FALSE;
++         dc = target ? target : GetWindowDC(hwnd);
++@@ -1086,6 +1288,156 @@ static BOOL draw_non_client(HWND hwnd, HDC target, BOOL paint)
++         return FALSE;
++     }
++     ExcludeClipRect(dc, client.left, client.top, client.right, client.bottom);
+++    if (dwm_composited_frame(hwnd))
+++    {
+++        UINT dpi = GetDpiForWindow(hwnd);
+++        HTHEME dwm = OpenThemeDataForDpi(NULL, L"DWMWindow", dpi);
+++        if (dwm)
+++        {
+++            BP_PAINTPARAMS bp = {sizeof(bp), BPPF_ERASE};
+++            HDC memdc = NULL;
+++            HPAINTBUFFER pb;
+++            int dwm_state = active ? 1 : 2;
+++
+++            sync_dwm_frame_prop(hwnd, TRUE, border_x, border_x, caption.bottom, border_y);
+++            caption_visible = RectVisible(dc, &caption);
+++            if (caption_visible)
+++            {
+++                if ((pb = BeginBufferedPaint(dc, &caption, BPBF_TOPDOWNDIB, &bp, &memdc)))
+++                {
+++                    DrawThemeBackground(dwm, memdc, tool ? 54 : 56, dwm_state, &caption, NULL);
+++
+++                    text = caption;
+++                    text.top = border_y;
+++                    text.left += border_x + 2;
+++                    text.right -= border_x + 2;
+++                    options = (DWORD)(DWORD_PTR)GetPropW(hwnd, L"Win4WineNonClientOptions");
+++                    icon = (HICON)SendMessageW(hwnd, WM_GETICON, ICON_SMALL2, 0);
+++                    if (!icon) icon = (HICON)GetClassLongPtrW(hwnd, GCLP_HICONSM);
+++                    if (!icon) icon = (HICON)SendMessageW(hwnd, WM_GETICON, ICON_BIG, 0);
+++                    if (!icon) icon = (HICON)GetClassLongPtrW(hwnd, GCLP_HICON);
+++                    if (!icon && !(exstyle & WS_EX_DLGMODALFRAME))
+++                        icon = LoadImageW(NULL, (LPCWSTR)IDI_WINLOGO, IMAGE_ICON,
+++                                          GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON),
+++                                          LR_DEFAULTCOLOR | LR_SHARED);
+++                    if ((options & WTNCA_NODRAWICON) || tool) icon = NULL;
+++                    if (icon && (style & WS_SYSMENU))
+++                    {
+++                        int iw = GetSystemMetrics(SM_CXSMICON), ih = GetSystemMetrics(SM_CYSMICON);
+++                        draw_icon_composited(memdc, text.left, text.top + (caption_height - ih) / 2, icon, iw, ih);
+++                        text.left += iw + 4;
+++                    }
+++                    else if (tool) text.left -= 1;
+++                    else text.left += 2;
+++
+++                    if (style & WS_SYSMENU)
+++                    {
+++                        POINT cursor;
+++                        int hit = HTNOWHERE, button_state;
+++                        HMENU menu = GetSystemMenu(hwnd, FALSE);
+++                        UINT close_state = GetMenuState(menu, SC_CLOSE, MF_BYCOMMAND);
+++                        BOOL lone = !(style & (WS_MINIMIZEBOX | WS_MAXIMIZEBOX)) && !(exstyle & WS_EX_CONTEXTHELP);
+++
+++                        GetCursorPos(&cursor);
+++                        if (cursor.x >= 0 && cursor.y >= 0)
+++                            hit = SendMessageW(hwnd, WM_NCHITTEST, 0, MAKELPARAM(cursor.x, cursor.y));
+++                        part = buttons[0];
+++                        button_state = (close_state == (UINT)-1 || (close_state & (MF_DISABLED | MF_GRAYED)))
+++                            ? 4 : hit == HTCLOSE ? (GetKeyState(VK_LBUTTON) < 0 ? 3 : 2) : 1;
+++                        draw_dwm_button(dwm, memdc, &part, dpi, active, tool, lone, 0, button_state);
+++                        text.right = part.left - 4;
+++                        if (tool) ;
+++                        else if (style & (WS_MINIMIZEBOX | WS_MAXIMIZEBOX))
+++                        {
+++                            part = buttons[1];
+++                            button_state = !(style & WS_MAXIMIZEBOX) ? 4
+++                                : hit == HTMAXBUTTON ? (GetKeyState(VK_LBUTTON) < 0 ? 3 : 2) : 1;
+++                            draw_dwm_button(dwm, memdc, &part, dpi, active, FALSE, FALSE, maximized ? 3 : 1, button_state);
+++                            part = buttons[2];
+++                            button_state = !(style & WS_MINIMIZEBOX) ? 4
+++                                : hit == HTMINBUTTON ? (GetKeyState(VK_LBUTTON) < 0 ? 3 : 2) : 1;
+++                            draw_dwm_button(dwm, memdc, &part, dpi, active, FALSE, FALSE, 2, button_state);
+++                            text.right = part.left - 4;
+++                        }
+++                        else if (exstyle & WS_EX_CONTEXTHELP)
+++                        {
+++                            part = buttons[1];
+++                            button_state = hit == HTHELP ? (GetKeyState(VK_LBUTTON) < 0 ? 3 : 2) : 1;
+++                            draw_dwm_button(dwm, memdc, &part, dpi, active, FALSE, FALSE, 4, button_state);
+++                            text.right = part.left - 4;
+++                        }
+++                    }
+++
+++                    if (icon && !tool)
+++                    {
+++                        RECT available, used;
+++                        SetRect(&available, text.left - 1, 0, text.right - 1, caption.bottom);
+++                        if (ribbon_caption_layout(hwnd, &available, &used))
+++                        {
+++                            ribbon_caption_draw(hwnd, memdc);
+++                            text.left = used.right;
+++                        }
+++                    }
+++
+++                    {
+++                        NONCLIENTMETRICSW ncm = {sizeof(ncm)};
+++                        if (SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0))
+++                            font = CreateFontIndirectW(tool ? &ncm.lfSmCaptionFont : &ncm.lfCaptionFont);
+++                        else if (SUCCEEDED(GetThemeSysFont(theme, TMT_CAPTIONFONT, &lf)))
+++                            font = CreateFontIndirectW(&lf);
+++                    }
+++                    if (font) SelectObject(memdc, font);
+++                    title[0] = 0;
+++                    if (!(options & WTNCA_NODRAWCAPTION)) GetWindowTextW(hwnd, title, ARRAY_SIZE(title));
+++                    text.bottom = text.top + caption_height + 1;
+++                    if (title[0] && text.right > text.left)
+++                    {
+++                        RECT calc = text, glow_rc;
+++                        DTTOPTS dtt = {sizeof(dtt)};
+++                        DrawTextW(memdc, title, -1, &calc,
+++                                  DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS | DT_CALCRECT);
+++                        glow_rc.left = max(caption.left + border_x, calc.left - MulDiv(14, dpi, 96));
+++                        glow_rc.right = min(text.right + MulDiv(10, dpi, 96), calc.right + MulDiv(14, dpi, 96));
+++                        glow_rc.top = max(caption.top + 1, text.top - MulDiv(6, dpi, 96));
+++                        glow_rc.bottom = min(caption.bottom, text.bottom + MulDiv(6, dpi, 96));
+++                        if (glow_rc.right > glow_rc.left && glow_rc.bottom > glow_rc.top)
+++                            DrawThemeBackground(dwm, memdc, 55, 1, &glow_rc, &caption);
+++                        dtt.dwFlags = DTT_COMPOSITED | DTT_TEXTCOLOR;
+++                        dtt.crText = RGB(0, 0, 0);
+++                        DrawThemeTextEx(theme, memdc, tool ? WP_SMALLCAPTION : maximized ? WP_MAXCAPTION : WP_CAPTION,
+++                                        state, title, -1, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
+++                                        &text, &dtt);
+++                    }
+++                    EndBufferedPaint(pb, TRUE);
+++                }
+++            }
+++
+++            part = window; part.top = caption.bottom; part.right = border_x; part.bottom = window.bottom - border_y;
+++            if (part.right > part.left && part.bottom > part.top && RectVisible(dc, &part) &&
+++                (pb = BeginBufferedPaint(dc, &part, BPBF_TOPDOWNDIB, &bp, &memdc)))
+++            {
+++                DrawThemeBackground(dwm, memdc, tool ? 52 : 33, dwm_state, &part, NULL);
+++                EndBufferedPaint(pb, TRUE);
+++            }
+++            part = window; part.top = caption.bottom; part.left = window.right - border_x; part.bottom = window.bottom - border_y;
+++            if (part.right > part.left && part.bottom > part.top && RectVisible(dc, &part) &&
+++                (pb = BeginBufferedPaint(dc, &part, BPBF_TOPDOWNDIB, &bp, &memdc)))
+++            {
+++                DrawThemeBackground(dwm, memdc, tool ? 53 : 41, dwm_state, &part, NULL);
+++                EndBufferedPaint(pb, TRUE);
+++            }
+++            part = window; part.top = window.bottom - border_y;
+++            if (part.right > part.left && part.bottom > part.top && RectVisible(dc, &part) &&
+++                (pb = BeginBufferedPaint(dc, &part, BPBF_TOPDOWNDIB, &bp, &memdc)))
+++            {
+++                DrawThemeBackground(dwm, memdc, tool ? 44 : 1, dwm_state, &part, NULL);
+++                EndBufferedPaint(pb, TRUE);
+++            }
+++            CloseThemeData(dwm);
+++            goto done;
+++        }
+++    }
+++    sync_dwm_frame_prop(hwnd, FALSE, 0, 0, 0, 0);
++     /* A target clipped to the borders skips the caption, the costly part. */
++     caption_visible = RectVisible(dc, &caption);
++     if (caption_visible)
++diff --git a/dlls/winex11.drv/bitblt.c b/dlls/winex11.drv/bitblt.c
++index 72070c3..cca0372 100644
++--- a/dlls/winex11.drv/bitblt.c
+++++ b/dlls/winex11.drv/bitblt.c
++@@ -1641,6 +1641,7 @@ struct x11drv_window_surface
++     GC                    gc;
++     struct x11drv_image  *image;
++     BOOL                  byteswap;
+++    BOOL                  preserve_alpha;
++ };
++ 
++ static struct x11drv_window_surface *get_x11_surface( struct window_surface *surface )
++@@ -1969,6 +1970,8 @@ static BOOL x11drv_surface_flush( struct window_surface *window_surface, const R
++         /* win4wine: a window without an alpha channel ignores these bits, and
++          * setting them in each pixel took longer than sending the picture */
++         if (ximage->depth == 24 && win4wine_external_shell()) alpha_bits = 0;
+++        /* win4wine: composited Windows 7 windows keep their real 8-bit alpha channel */
+++        if (surface->preserve_alpha) alpha_bits = 0;
++     }
++ 
++     if (src != dst)
++@@ -2155,6 +2158,7 @@ static struct window_surface *create_surface( HWND hwnd, Window window, const XV
++         surface = get_x11_surface( window_surface );
++         surface->image = image;
++         surface->byteswap = byteswap;
+++        surface->preserve_alpha = (use_alpha && win4wine_composited());
++         surface->window = window;
++         surface->gc = XCreateGC( gdi_display, window, 0, NULL );
++         XSetSubwindowMode( gdi_display, surface->gc, IncludeInferiors );
++@@ -2198,6 +2202,12 @@ BOOL X11DRV_CreateWindowSurface( HWND hwnd, BOOL layered, const RECT *surface_re
++     {
++         data->layered = TRUE;
++         if (!data->embedded && argb_visual.visualid) set_window_visual( data, &argb_visual, TRUE );
+++        if (win4wine_composited() && data->whole_window && data->use_alpha)
+++        {
+++            unsigned long val = 1;
+++            XChangeProperty( data->display, data->whole_window, x11drv_atom(_WIN4WINE_LAYERED),
+++                             XA_CARDINAL, 32, PropModeReplace, (unsigned char *)&val, 1 );
+++        }
++     }
++     else if (enable_direct_drawing( data, layered ))
++     {
++@@ -2206,7 +2216,7 @@ BOOL X11DRV_CreateWindowSurface( HWND hwnd, BOOL layered, const RECT *surface_re
++     }
++ 
++     *surface = create_surface( data->hwnd, data->whole_window, &data->vis, surface_rect,
++-                               layered ? data->use_alpha : FALSE );
+++                               (layered || win4wine_composited()) ? data->use_alpha : FALSE );
++ 
++ done:
++     release_win_data( data );
++diff --git a/dlls/winex11.drv/window.c b/dlls/winex11.drv/window.c
++index d3d700c..8d6488b 100644
++--- a/dlls/winex11.drv/window.c
+++++ b/dlls/winex11.drv/window.c
++@@ -106,6 +106,26 @@ static const WCHAR clip_window_prop[] =
++     {'_','_','w','i','n','e','_','x','1','1','_','c','l','i','p','_','w','i','n','d','o','w',0};
++ static const WCHAR focus_time_prop[] =
++     {'_','_','w','i','n','e','_','x','1','1','_','f','o','c','u','s','_','t','i','m','e',0};
+++static const WCHAR dwm_blur_flags_prop[] =
+++    {'_','_','w','i','n','e','_','d','w','m','_','b','l','u','r','_','f','l','a','g','s',0};
+++static const WCHAR dwm_blur_lt_prop[] =
+++    {'_','_','w','i','n','e','_','d','w','m','_','b','l','u','r','_','l','t',0};
+++static const WCHAR dwm_blur_rb_prop[] =
+++    {'_','_','w','i','n','e','_','d','w','m','_','b','l','u','r','_','r','b',0};
+++static const WCHAR dwm_margins_set_prop[] =
+++    {'_','_','w','i','n','e','_','d','w','m','_','m','a','r','g','i','n','s','_','s','e','t',0};
+++static const WCHAR dwm_margins_lr_prop[] =
+++    {'_','_','w','i','n','e','_','d','w','m','_','m','a','r','g','i','n','s','_','l','r',0};
+++static const WCHAR dwm_margins_tb_prop[] =
+++    {'_','_','w','i','n','e','_','d','w','m','_','m','a','r','g','i','n','s','_','t','b',0};
+++static const WCHAR dwm_ncrp_prop[] =
+++    {'_','_','w','i','n','e','_','d','w','m','_','n','c','r','p',0};
+++static const WCHAR dwm_frame_prop[] =
+++    {'_','_','w','i','n','e','_','d','w','m','_','f','r','a','m','e',0};
+++static const WCHAR dwm_frame_lr_prop[] =
+++    {'_','_','w','i','n','e','_','d','w','m','_','f','r','a','m','e','_','l','r',0};
+++static const WCHAR dwm_frame_tb_prop[] =
+++    {'_','_','w','i','n','e','_','d','w','m','_','f','r','a','m','e','_','t','b',0};
++ 
++ static const char *debugstr_mwm_hints( const MwmHints *hints )
++ {
++@@ -419,6 +439,145 @@ static HWND hwnd_from_window( Display *display, Window window )
++     return hwnd;
++ }
++ 
+++static BOOL window_class_is_ascii( HWND hwnd, const char *expected )
+++{
+++    WCHAR buffer[64];
+++    UNICODE_STRING name = { 0, sizeof(buffer), buffer };
+++    unsigned int len, i;
+++
+++    len = NtUserGetClassName( hwnd, FALSE, &name );
+++    for (i = 0; i < len && expected[i]; i++)
+++        if (buffer[i] != (unsigned char)expected[i]) return FALSE;
+++    return i == len && !expected[i];
+++}
+++
+++static BOOL window_wants_dwm_alpha( HWND hwnd )
+++{
+++    static const char *const shell_classes[] =
+++    {
+++        "Shell_TrayWnd", "DV2ControlHost", "TaskListThumbnailWnd",
+++        "ClockFlyoutWindow", "TrayNotifyFlyout", "BaseBar",
+++        "LauncherTip", "NotifyIconOverflowWindow", "TaskSwitcherWnd"
+++    };
+++    DWORD style, ncrp;
+++    unsigned int i;
+++
+++    if (!win4wine_composited() || !argb_visual.visualid) return FALSE;
+++    if (window_class_is_ascii( hwnd, "Progman" ) || window_class_is_ascii( hwnd, "WorkerW" ))
+++        return FALSE;
+++    if (NtUserGetProp( hwnd, dwm_blur_flags_prop ) ||
+++        NtUserGetProp( hwnd, dwm_margins_set_prop ) ||
+++        NtUserGetProp( hwnd, dwm_frame_prop ))
+++        return TRUE;
+++    style = NtUserGetWindowLongW( hwnd, GWL_STYLE );
+++    ncrp = HandleToULong( NtUserGetProp( hwnd, dwm_ncrp_prop ) );
+++    if ((style & WS_CAPTION) == WS_CAPTION && !(style & WS_CHILD) && ncrp != 1)
+++        return TRUE;
+++    for (i = 0; i < ARRAY_SIZE(shell_classes); i++)
+++        if (window_class_is_ascii( hwnd, shell_classes[i] )) return TRUE;
+++    return FALSE;
+++}
+++
+++static void publish_dwm_properties( struct x11drv_win_data *data )
+++{
+++    DWORD blur_flags, margins_set, ncrp, dwm_frame, style;
+++    unsigned long layered_val = 1;
+++
+++    if (!win4wine_composited() || !data->whole_window) return;
+++
+++    if (data->layered && data->use_alpha)
+++        XChangeProperty( data->display, data->whole_window, x11drv_atom(_WIN4WINE_LAYERED),
+++                         XA_CARDINAL, 32, PropModeReplace, (unsigned char *)&layered_val, 1 );
+++    else
+++        XDeleteProperty( data->display, data->whole_window, x11drv_atom(_WIN4WINE_LAYERED) );
+++
+++    blur_flags = HandleToULong( NtUserGetProp( data->hwnd, dwm_blur_flags_prop ) );
+++    if (blur_flags)
+++    {
+++        DWORD lt = HandleToULong( NtUserGetProp( data->hwnd, dwm_blur_lt_prop ) );
+++        DWORD rb = HandleToULong( NtUserGetProp( data->hwnd, dwm_blur_rb_prop ) );
+++        int cx_off = data->rects.client.left - data->rects.visible.left;
+++        int cy_off = data->rects.client.top - data->rects.visible.top;
+++        long blur[5];
+++
+++        blur[0] = blur_flags;
+++        blur[1] = (blur_flags == 2) ? ((short)LOWORD(lt) + cx_off) : 0;
+++        blur[2] = (blur_flags == 2) ? ((short)HIWORD(lt) + cy_off) : 0;
+++        blur[3] = (blur_flags == 2) ? ((short)LOWORD(rb) + cx_off) : 0;
+++        blur[4] = (blur_flags == 2) ? ((short)HIWORD(rb) + cy_off) : 0;
+++        XChangeProperty( data->display, data->whole_window, x11drv_atom(_WIN4WINE_DWM_BLUR),
+++                         XA_CARDINAL, 32, PropModeReplace, (unsigned char *)blur, 5 );
+++    }
+++    else
+++    {
+++        XDeleteProperty( data->display, data->whole_window, x11drv_atom(_WIN4WINE_DWM_BLUR) );
+++    }
+++
+++    margins_set = HandleToULong( NtUserGetProp( data->hwnd, dwm_margins_set_prop ) );
+++    ncrp = HandleToULong( NtUserGetProp( data->hwnd, dwm_ncrp_prop ) );
+++    dwm_frame = HandleToULong( NtUserGetProp( data->hwnd, dwm_frame_prop ) );
+++    style = NtUserGetWindowLongW( data->hwnd, GWL_STYLE );
+++    {
+++        long margins[8] = {0};
+++        if (dwm_frame && ncrp != 1 && (style & WS_CAPTION) == WS_CAPTION && !(style & WS_CHILD))
+++        {
+++            DWORD flr = HandleToULong( NtUserGetProp( data->hwnd, dwm_frame_lr_prop ) );
+++            DWORD ftb = HandleToULong( NtUserGetProp( data->hwnd, dwm_frame_tb_prop ) );
+++            int vis_off_x = max( 0, data->rects.visible.left - data->rects.window.left );
+++            int vis_off_y = max( 0, data->rects.visible.top - data->rects.window.top );
+++            if (flr || ftb)
+++            {
+++                margins[0] = max( 0, (int)LOWORD(flr) - vis_off_x );
+++                margins[1] = max( 0, (int)HIWORD(flr) - vis_off_x );
+++                margins[2] = max( 0, (int)LOWORD(ftb) - vis_off_y );
+++                margins[3] = max( 0, (int)HIWORD(ftb) - vis_off_y );
+++            }
+++            else
+++            {
+++                margins[0] = max( 0, data->rects.client.left - data->rects.visible.left );
+++                margins[1] = max( 0, data->rects.visible.right - data->rects.client.right );
+++                margins[2] = max( 0, data->rects.client.top - data->rects.visible.top );
+++                margins[3] = max( 0, data->rects.visible.bottom - data->rects.client.bottom );
+++            }
+++        }
+++        if (margins_set)
+++        {
+++            DWORD lr = HandleToULong( NtUserGetProp( data->hwnd, dwm_margins_lr_prop ) );
+++            DWORD tb = HandleToULong( NtUserGetProp( data->hwnd, dwm_margins_tb_prop ) );
+++            margins[4] = (short)LOWORD(lr);
+++            margins[5] = (short)HIWORD(lr);
+++            margins[6] = (short)LOWORD(tb);
+++            margins[7] = (short)HIWORD(tb);
+++        }
+++        if (margins[0] || margins[1] || margins[2] || margins[3] || margins_set)
+++            XChangeProperty( data->display, data->whole_window, x11drv_atom(_WIN4WINE_DWM_MARGINS),
+++                             XA_CARDINAL, 32, PropModeReplace, (unsigned char *)margins, 8 );
+++        else
+++            XDeleteProperty( data->display, data->whole_window, x11drv_atom(_WIN4WINE_DWM_MARGINS) );
+++    }
+++}
+++
+++static void window_set_wm_state( struct x11drv_win_data *data, UINT new_state, BOOL activate );
+++
+++static void sync_dwm_window( struct x11drv_win_data *data )
+++{
+++    if (!win4wine_composited() || !data->whole_window) return;
+++
+++    if (window_wants_dwm_alpha( data->hwnd ) && !data->embedded &&
+++        argb_visual.visualid && data->vis.visualid != argb_visual.visualid)
+++    {
+++        BOOL was_mapped = (data->desired_state.wm_state == NormalState);
+++        set_window_visual( data, &argb_visual, TRUE );
+++        if (was_mapped && data->whole_window)
+++            window_set_wm_state( data, NormalState, FALSE );
+++    }
+++    else
+++    {
+++        publish_dwm_properties( data );
+++    }
+++    XFlush( data->display );
+++}
+++
++ /***********************************************************************
++  *              alloc_win_data
++  */
++@@ -430,6 +589,11 @@ static struct x11drv_win_data *alloc_win_data( Display *display, HWND hwnd )
++     {
++         data->display = display;
++         data->vis = default_visual;
+++        if (window_wants_dwm_alpha( hwnd ))
+++        {
+++            data->vis = argb_visual;
+++            data->use_alpha = TRUE;
+++        }
++         data->hwnd = hwnd;
++         data->user_time = -1;
++         pthread_mutex_lock( &win_data_mutex );
++@@ -2940,6 +3104,7 @@ static void create_whole_window( struct x11drv_win_data *data )
++     if (!NtUserGetLayeredWindowAttributes( data->hwnd, &key, &alpha, &layered_flags )) layered_flags = 0;
++     sync_window_opacity( data->display, data->whole_window, alpha, layered_flags );
++     sync_window_input_shape( data );
+++    publish_dwm_properties( data );
++ 
++     XFlush( data->display );  /* make sure the window exists before we start painting to it */
++ 
++@@ -3913,6 +4078,12 @@ void X11DRV_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint, UIN
++     if (data->shadow_pending && (new_style & WS_VISIBLE) && data->whole_window)
++         create_drop_shadow( data, data->whole_window );
++ 
+++    if (win4wine_composited() && data->whole_window &&
+++        ((swp_flags & (SWP_FRAMECHANGED | SWP_STATECHANGED)) ||
+++         !EqualRect( &old_rects.client, &new_rects->client ) ||
+++         !EqualRect( &old_rects.visible, &new_rects->visible )))
+++        publish_dwm_properties( data );
+++
++     /* if window was fullscreen and is being hidden, release cursor clipping */
++     was_fullscreen &= data->desired_state.wm_state != NormalState;
++ 
++@@ -4047,7 +4218,8 @@ void X11DRV_SetLayeredWindowAttributes( HWND hwnd, COLORREF key, BYTE alpha, DWO
++ 
++     if (data)
++     {
++-        set_window_visual( data, &default_visual, FALSE );
+++        if (!window_wants_dwm_alpha( hwnd ))
+++            set_window_visual( data, &default_visual, FALSE );
++ 
++         if (data->whole_window)
++         {
++@@ -4056,6 +4228,7 @@ void X11DRV_SetLayeredWindowAttributes( HWND hwnd, COLORREF key, BYTE alpha, DWO
++         }
++ 
++         data->layered = TRUE;
+++        publish_dwm_properties( data );
++         release_win_data( data );
++     }
++     else
++@@ -4176,6 +4349,22 @@ LRESULT X11DRV_WindowMessage( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp )
++     case WM_X11DRV_ADD_TAB:
++         taskbar_add_tab( hwnd );
++         return 0;
+++    case WM_X11DRV_DWM_UPDATE:
+++        if ((data = get_win_data( hwnd )))
+++        {
+++            sync_dwm_window( data );
+++            release_win_data( data );
+++        }
+++        return 0;
+++    case WM_X11DRV_DWM_COLOR:
+++        if (win4wine_composited())
+++        {
+++            unsigned long vals[3] = { (unsigned long)wp, LOWORD(lp), HIWORD(lp) };
+++            XChangeProperty( gdi_display, root_window, x11drv_atom(_WIN4WINE_DWM_COLOR),
+++                             XA_CARDINAL, 32, PropModeReplace, (unsigned char *)vals, 3 );
+++            XFlush( gdi_display );
+++        }
+++        return 0;
++     default:
++         FIXME( "got window msg %x hwnd %p wp %lx lp %lx\n", msg, hwnd, (long)wp, lp );
++         return 0;
++diff --git a/dlls/winex11.drv/x11drv.h b/dlls/winex11.drv/x11drv.h
++index a30fe59..abc5f9f 100644
++--- a/dlls/winex11.drv/x11drv.h
+++++ b/dlls/winex11.drv/x11drv.h
++@@ -577,6 +577,10 @@ enum x11drv_atoms
++     XATOM_text_rtf,
++     XATOM_text_richtext,
++     XATOM_text_uri_list,
+++    XATOM__WIN4WINE_DWM_BLUR,
+++    XATOM__WIN4WINE_DWM_MARGINS,
+++    XATOM__WIN4WINE_DWM_COLOR,
+++    XATOM__WIN4WINE_LAYERED,
++     NB_XATOMS
++ };
++ 
++@@ -624,7 +628,9 @@ enum x11drv_window_messages
++     WM_X11DRV_SET_WIN_REGION,
++     WM_X11DRV_DELETE_TAB,
++     WM_X11DRV_ADD_TAB,
++-    WM_X11DRV_PAINTED
+++    WM_X11DRV_PAINTED,
+++    WM_X11DRV_DWM_UPDATE,
+++    WM_X11DRV_DWM_COLOR
++ };
++ 
++ /* _NET_WM_STATE properties that we keep track of */
++diff --git a/dlls/winex11.drv/x11drv_main.c b/dlls/winex11.drv/x11drv_main.c
++index e0bde9a..f20ced4 100644
++--- a/dlls/winex11.drv/x11drv_main.c
+++++ b/dlls/winex11.drv/x11drv_main.c
++@@ -193,7 +193,11 @@ const char * const X11DRV_atom_names[NB_XATOMS - FIRST_XATOM] =
++     "text/plain",
++     "text/rtf",
++     "text/richtext",
++-    "text/uri-list"
+++    "text/uri-list",
+++    "_WIN4WINE_DWM_BLUR",
+++    "_WIN4WINE_DWM_MARGINS",
+++    "_WIN4WINE_DWM_COLOR",
+++    "_WIN4WINE_LAYERED"
++ };
++ 
++ /***********************************************************************
++diff --git a/include/wine/win4wine.h b/include/wine/win4wine.h
++index 46962d1..ebd94d7 100644
++--- a/include/wine/win4wine.h
+++++ b/include/wine/win4wine.h
++@@ -30,6 +30,10 @@ enum win4wine_shell
++ /* NtUserMsgWaitForMultipleObjectsEx: DirectUser asks, between the steps of its animations */
++ #define WIN4WINE_MWMO_ANIMATION 0x40000000
++ 
+++/* Internal driver messages for DWM composition state (after WM_X11DRV_PAINTED). */
+++#define WIN4WINE_WM_DWM_UPDATE 0x80001005
+++#define WIN4WINE_WM_DWM_COLOR  0x80001006
+++
++ /* NAME is WIN4WINE_SHELL's value, LEN characters */
++ #define WIN4WINE_SHELL_KIND(name, len) \
++     (win4wine_shell_name_is( (name), (len), "win7" ) ? WIN4WINE_SHELL_WIN7 : \
++@@ -67,6 +71,19 @@ static inline enum win4wine_shell win4wine_shell(void)
++     return kind;
++ }
++ 
+++static inline BOOL win4wine_composited(void)
+++{
+++    static int composited = -1;
+++
+++    if (win4wine_shell() != WIN4WINE_SHELL_WIN7) return FALSE;
+++    if (composited < 0)
+++    {
+++        const char *val = getenv( "WIN4WINE_COMPOSITED" );
+++        composited = val && val[0] && strcmp( val, "0" ) != 0;
+++    }
+++    return composited;
+++}
+++
++ #else
++ 
++ static inline BOOL win4wine_shell_name_is( const WCHAR *name, unsigned int len, const char *expected )
++@@ -115,6 +132,26 @@ static inline enum win4wine_shell win4wine_shell(void)
++     return kind;
++ }
++ 
+++static inline BOOL win4wine_composited(void)
+++{
+++    static int composited = -1;
+++
+++    if (win4wine_shell() != WIN4WINE_SHELL_WIN7) return FALSE;
+++    if (composited < 0)
+++    {
+++        UNICODE_STRING name = RTL_CONSTANT_STRING( L"WIN4WINE_COMPOSITED" ), value;
+++        WCHAR buffer[16];
+++        NTSTATUS status;
+++
+++        value.Buffer = buffer;
+++        value.Length = 0;
+++        value.MaximumLength = sizeof(buffer);
+++        status = RtlQueryEnvironmentVariable_U( NULL, &name, &value );
+++        composited = !status && value.Length > 0 && !(value.Length == sizeof(WCHAR) && buffer[0] == '0');
+++    }
+++    return composited;
+++}
+++
++ #else
++ 
++ static inline BOOL win4wine_external_shell(void)
++@@ -148,6 +185,23 @@ static inline enum win4wine_shell win4wine_shell(void)
++     return kind;
++ }
++ 
+++static inline BOOL win4wine_composited(void)
+++{
+++    static int composited = -1;
+++
+++    if (win4wine_shell() != WIN4WINE_SHELL_WIN7) return FALSE;
+++    if (composited < 0)
+++    {
+++        DWORD error = GetLastError(), len;
+++        WCHAR buffer[16];
+++
+++        len = GetEnvironmentVariableW( L"WIN4WINE_COMPOSITED", buffer, ARRAY_SIZE(buffer) );
+++        composited = len > 0 && !(len == 1 && buffer[0] == '0');
+++        SetLastError( error );
+++    }
+++    return composited;
+++}
+++
++ #endif
++ 
++ #endif
 -- 
 2.47.3
 

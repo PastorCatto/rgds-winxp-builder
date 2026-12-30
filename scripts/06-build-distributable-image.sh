@@ -4,7 +4,7 @@
 #
 # ZERO Microsoft files, ZERO personal credentials, ZERO proprietary emulators!
 #
-# Usage: sudo ./scripts/06-build-distributable-image.sh [output-name]
+# Usage: sudo ./scripts/06-build-distributable-image.sh [--os xp|win7] [output-name]
 set -euo pipefail
 
 export PATH="$PATH:/usr/sbin:/sbin"
@@ -14,17 +14,39 @@ if [ "$(id -u)" -ne 0 ]; then
     exit 1
 fi
 
+OS_MODE="xp"
+OUT_NAME=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --os) OS_MODE="$2"; shift 2 ;;
+        --os=*) OS_MODE="${1#--os=}"; shift ;;
+        *) OUT_NAME="$1"; shift ;;
+    esac
+done
+
 REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 PARENT_DIR="$(cd "$REPO_DIR/.." && pwd)"
-OUT_NAME="${1:-RGDS-WinXP-BYO-ISO-v1.0}"
+if [ -z "$OUT_NAME" ]; then
+    if [ "$OS_MODE" = "win7" ]; then
+        OUT_NAME="rgds-win7-byo-iso"
+    else
+        OUT_NAME="RGDS-WinXP-BYO-ISO-v1.0"
+    fi
+fi
 
 # Locate base Armbian image and pre-cached open-source assets
 ARMBIAN_XZ="${ARMBIAN_XZ:-$(ls "$REPO_DIR"/images/Armbian_*rg-ds*trixie*.img.xz "$PARENT_DIR"/images/Armbian_*rg-ds*trixie*.img.xz 2>/dev/null | head -n1 || true)}"
-WIN4WINE_SRC="${WIN4WINE_SRC:-$([ -d "$REPO_DIR/third_party/win4wine" ] && echo "$REPO_DIR/third_party/win4wine" || echo "$PARENT_DIR/third_party/win4wine")}"
+if [ "$OS_MODE" = "win7" ] && [ -d "$PARENT_DIR/win4wine-aero" ]; then
+    WIN4WINE_SRC="${WIN4WINE_SRC:-$PARENT_DIR/win4wine-aero}"
+else
+    WIN4WINE_SRC="${WIN4WINE_SRC:-$([ -d "$REPO_DIR/third_party/win4wine" ] && echo "$REPO_DIR/third_party/win4wine" || echo "$PARENT_DIR/third_party/win4wine")}"
+fi
 CACHE_ROOT="${CACHE_ROOT:-$([ -d "$REPO_DIR/work/cache" ] && echo "$REPO_DIR/work/cache" || echo "$PARENT_DIR/work/cache")}"
 WINE_CACHE="$CACHE_ROOT/wine-install"
 W4W_BIN="$CACHE_ROOT/win4wine-v0.21.0/w4w-linux-arm64"
 BRIDGE_CACHE="$CACHE_ROOT/bridge-arm64"
+BRIDGE_WIN7_EXTRA="$CACHE_ROOT/bridge-arm64-win7"
+WINE_AERO_BUILD="$PARENT_DIR/win4wine-aero/.local/wine-build-release"
 BOX64_DEB="$(ls "$CACHE_ROOT"/box64/box64-generic-arm_*.deb 2>/dev/null | head -n1 || true)"
 MELONDS_SO="$CACHE_ROOT/emulators/libretro/melondsds_libretro.so"
 RA_PACKS_DIR="$CACHE_ROOT/emulators/retroarch-packs"
@@ -82,9 +104,24 @@ mkdir -p "$STAGE/win4wine/.local/bin" "$STAGE/win4wine/.local/wine-install"
 cp -f "$W4W_BIN" "$STAGE/win4wine/.local/bin/w4w"
 chmod 755 "$STAGE/win4wine/.local/bin/w4w"
 rsync -a --delete "$WINE_CACHE/" "$STAGE/win4wine/.local/wine-install/"
+# Overlay native 32-bit ARGB Aero Glass Wine 11.0 DLLs when building --os win7
+if [ "$OS_MODE" = "win7" ] && [ -d "$WINE_AERO_BUILD/dlls" ]; then
+    echo "  -> Overlaying native 32-bit ARGB Aero Wine 11.0 DLLs (dwmapi, uxtheme, winex11)..."
+    for f in dwmapi/x86_64-windows/dwmapi.dll uxtheme/x86_64-windows/uxtheme.dll winex11.drv/x86_64-windows/winex11.drv; do
+        [ -f "$WINE_AERO_BUILD/dlls/$f" ] && cp -f "$WINE_AERO_BUILD/dlls/$f" "$STAGE/win4wine/.local/wine-install/lib/wine/x86_64-windows/"
+    done
+    for f in dwmapi/i386-windows/dwmapi.dll uxtheme/i386-windows/uxtheme.dll winex11.drv/i386-windows/winex11.drv; do
+        [ -f "$WINE_AERO_BUILD/dlls/$f" ] && cp -f "$WINE_AERO_BUILD/dlls/$f" "$STAGE/win4wine/.local/wine-install/lib/wine/i386-windows/"
+    done
+    [ -f "$WINE_AERO_BUILD/dlls/winex11.drv/winex11.so" ] && \
+        cp -f "$WINE_AERO_BUILD/dlls/winex11.drv/winex11.so" "$STAGE/win4wine/.local/wine-install/lib/wine/x86_64-unix/"
+fi
 if [ -d "$BRIDGE_CACHE" ]; then
     mkdir -p "$STAGE/win4wine/.local/bridge"
     rsync -a --delete "$BRIDGE_CACHE/" "$STAGE/win4wine/.local/bridge/"
+    if [ "$OS_MODE" = "win7" ] && [ -d "$BRIDGE_WIN7_EXTRA" ]; then
+        cp -f "$BRIDGE_WIN7_EXTRA"/* "$STAGE/win4wine/.local/bridge/" 2>/dev/null || true
+    fi
     if [ -x "$STAGE/win4wine/bridge-wm/build.sh" ]; then
         "$STAGE/win4wine/bridge-wm/build.sh" --state > "$STAGE/win4wine/.local/bridge/win4wine-sources" || true
     fi
@@ -102,6 +139,7 @@ fi
 # Initialize first-boot state machine = stage1 & disable Armbian's text firstrun wizard
 mkdir -p "$MNT/var/lib/rgds-setup"
 echo "stage1" > "$MNT/var/lib/rgds-setup/state"
+echo "$OS_MODE" > "$MNT/var/lib/rgds-setup/os"
 rm -f "$MNT/root/.not_logged_in_yet"
 
 # Configure silent boot kernel arguments for Plymouth (Boot 1 NTLDR -> Boot 2+ XP Pro) + cma=64M
@@ -209,7 +247,32 @@ if [ -f /etc/default/armbian-zram-config ]; then
 fi
 
 # Enable RG DS services + Stage 1 First-Boot Wizard (LightDM enabled automatically at end of Stage 3!)
-systemctl enable NetworkManager.service rgds-touch2mouse.service rgds-gamepad.service rgds-audio-init.service rgds-leds.service rgds-firstboot.service rgds-bootmgr.service
+systemctl enable NetworkManager.service rgds-touch2mouse.service rgds-gamepad.service rgds-audio-init.service rgds-leds.service rgds-firstboot.service
+if [ "$(cat /var/lib/rgds-setup/os 2>/dev/null || echo xp)" = "win7" ]; then
+    # Build ARM64 RK817 battery bridge + native Aero frames & supervisor inside chroot
+    apt-get install -y --no-install-recommends gcc libc6-dev pkg-config \
+        libxcb1-dev libxcb-composite0-dev libxcb-damage0-dev libxcb-present-dev \
+        libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-randr0-dev libglib2.0-dev
+    if [ -f /usr/local/src/librgds-power.c ]; then
+        gcc -shared -fPIC -O2 -o /usr/local/lib/librgds-power.so /usr/local/src/librgds-power.c -ldl
+        echo "Mains" > /etc/rgds-mains-type
+    fi
+    W4W=/opt/rgds-xp/win4wine
+    if [ -f "$W4W/bridge-wm/frames.c" ]; then
+        gcc -O2 -o "$W4W/.local/bridge/frames" "$W4W/bridge-wm/frames.c" \
+            $(pkg-config --cflags --libs xcb xcb-composite xcb-damage xcb-present xcb-render xcb-shape xcb-xfixes) -lm
+    fi
+    if [ -f "$W4W/session/supervisor.c" ]; then
+        gcc -O2 -I"$W4W/session" -o "$W4W/.local/bridge/supervisor" \
+            "$W4W/session/supervisor.c" "$W4W/session/screen.c" \
+            $(pkg-config --cflags --libs xcb xcb-randr glib-2.0)
+    fi
+    apt-get purge -y gcc libc6-dev pkg-config "libxcb*-dev" libglib2.0-dev || true
+    apt-get autoremove -y || true
+    systemctl disable rgds-bootmgr.service 2>/dev/null || true
+else
+    systemctl enable rgds-bootmgr.service 2>/dev/null || true
+fi
 systemctl disable lightdm.service rgds-pad2key.service systemd-networkd.service systemd-networkd-wait-online.service avahi-daemon.service cups.service rsyslog.service cron.service 2>/dev/null || true
 
 # Clean caches & machine-specific IDs for safe public distribution
