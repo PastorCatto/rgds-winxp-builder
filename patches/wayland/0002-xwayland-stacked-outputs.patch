@@ -1,0 +1,185 @@
+Subject: [PATCH] win4wine: stacked screens (Anbernic RG DS)
+
+Two screens one above another were placed side by side for Xwayland
+clients. When outputs are stacked and share one scale, X space now follows
+the output layout.
+
+The primary output can then be away from X 0,0, so geometry.tsv and the
+proxy's geometry command must count from the virtual screen, as bridge-wm
+does on X11; counting from the primary put XP frames and new Linux windows
+one screen height out.
+---
+diff --git a/src/win4wine.c b/src/win4wine.c
+index 524a26b..3a873dd 100644
+--- a/src/win4wine.c
++++ b/src/win4wine.c
+@@ -123,7 +123,6 @@ static struct {
+ 	xcb_atom_t atom_hwnd, atom_class, atom_net_wm_icon, atom_gtk_workareas,
+ 		atom_net_active_window, atom_user_time;
+ 	struct wl_list requests;    /* struct request, in sequence order */
+-	int origin_x, origin_y;     /* the primary output in X space: Win32's 0,0 */
+ 	bool randr;
+ 	uint8_t randr_event;
+ 	bool shape;                 /* X's SHAPE extension (shaped Wine windows) */
+@@ -724,36 +723,6 @@ set_randr_primary(void)
+ 	xcb_flush(w.x);
+ }
+ 
+-static void
+-update_origin(void)
+-{
+-	if (!w.x || !w.randr) {
+-		return;
+-	}
+-	/* Win32's 0,0 is the top-left of the X server's primary output */
+-	xcb_randr_get_output_primary_reply_t *primary = xcb_randr_get_output_primary_reply(w.x,
+-		xcb_randr_get_output_primary(w.x, w.root), NULL);
+-	int x = 0, y = 0;
+-	if (primary && primary->output) {
+-		xcb_randr_get_output_info_reply_t *info = xcb_randr_get_output_info_reply(w.x,
+-			xcb_randr_get_output_info(w.x, primary->output, XCB_CURRENT_TIME), NULL);
+-		if (info && info->crtc) {
+-			xcb_randr_get_crtc_info_reply_t *crtc = xcb_randr_get_crtc_info_reply(w.x,
+-				xcb_randr_get_crtc_info(w.x, info->crtc, XCB_CURRENT_TIME), NULL);
+-			if (crtc) {
+-				x = crtc->x, y = crtc->y;
+-			}
+-			free(crtc);
+-		}
+-		free(info);
+-	}
+-	free(primary);
+-	if (x != w.origin_x || y != w.origin_y) {
+-		w.origin_x = x, w.origin_y = y;
+-		win4wine_changed();
+-	}
+-}
+-
+ static void focus_wine_window(struct wlr_surface *focused);
+ 
+ static int
+@@ -833,7 +802,6 @@ handle_x_events(int fd, uint32_t mask, void *unused)
+ 	}
+ 	if (origin) {
+ 		set_randr_primary();
+-		update_origin();
+ 	}
+ 	if (refocus) {
+ 		/*
+@@ -888,7 +856,6 @@ win4wine_xwayland_ready(struct server *server)
+ 	w.x_source = wl_event_loop_add_fd(server->wl_event_loop, xcb_get_file_descriptor(w.x),
+ 		WL_EVENT_READABLE, handle_x_events, NULL);
+ 	set_randr_primary();
+-	update_origin();
+ 	if (w.workareas) {
+ 		struct wlr_box *areas = w.workareas;
+ 		w.workareas = NULL;
+@@ -1129,20 +1096,22 @@ x_geometry(struct view *view, struct wlr_box *xbox)
+ 	}
+ }
+ 
++/*
++ * geometry.tsv and the proxy's "geometry" command count from the top-left of
++ * the virtual screen, which is X space, as bridge-wm writes them on X11: the
++ * proxy adds SM_XVIRTUALSCREEN itself. (No offset for the primary output: it
++ * need not be the top-left one.)
++ */
+ static void
+ to_win32(const struct wlr_box *box, struct wlr_box *out)
+ {
+ 	xwayland_scale_to_x(w.server, box, out);
+-	out->x -= w.origin_x;
+-	out->y -= w.origin_y;
+ }
+ 
+ static void
+ from_win32(const struct wlr_box *box, struct wlr_box *out)
+ {
+ 	struct wlr_box xbox = *box;
+-	xbox.x += w.origin_x;
+-	xbox.y += w.origin_y;
+ 	xwayland_scale_from_x(w.server, &xbox, out);
+ }
+ 
+@@ -1317,8 +1286,6 @@ write_geometry(void)
+ 		}
+ 		struct wlr_box box, area = work_area(view), warea;
+ 		x_geometry(view, &box);
+-		box.x -= w.origin_x;
+-		box.y -= w.origin_y;
+ 		to_win32(&area, &warea);
+ 		fprintf(f, "%x %d %d %d %d %d %d %d %d %d\n", data->id, box.x, box.y,
+ 			box.width, box.height, view->maximized == VIEW_AXIS_BOTH,
+@@ -1786,14 +1753,10 @@ run_command(const char *op, uint32_t id, int nargs, const int *args, const struc
+ 		from_win32(&box, &geo);
+ 		struct wlr_box current;
+ 		x_geometry(view, &current);
+-		current.x -= w.origin_x;
+-		current.y -= w.origin_y;
+ 		if (wlr_box_equal(&current, &box)) {
+ 			return;
+ 		}
+ 		if (view->type == LAB_XWAYLAND_VIEW) {
+-			box.x += w.origin_x;
+-			box.y += w.origin_y;
+ 			xwayland_view_configure_x(view, &box);
+ 		} else {
+ 			view_move_resize(view, geo);
+diff --git a/src/xwayland-scale.c b/src/xwayland-scale.c
+index 5616153..b5e607b 100644
+--- a/src/xwayland-scale.c
++++ b/src/xwayland-scale.c
+@@ -46,6 +46,38 @@ comes_before(struct server *server, struct output *other, const struct wlr_box *
+ 	return obox->x < box->x || (obox->x == box->x && other < output);
+ }
+ 
++/*
++ * Whether the outputs are arranged one above another (the two screens of a
++ * handheld), all at one scale: X space then keeps their arrangement.
++ */
++static bool
++outputs_stacked(struct server *server)
++{
++	struct output *output;
++	bool found = false, stacked = false;
++	int y = 0;
++	float scale = 1;
++	wl_list_for_each(output, &server->outputs, link) {
++		struct wlr_box box;
++		if (!output->wlr_output->enabled) {
++			continue;
++		}
++		wlr_output_layout_get_box(server->output_layout, output->wlr_output, &box);
++		if (wlr_box_empty(&box)) {
++			continue;
++		}
++		if (!found) {
++			found = true, y = box.y, scale = output->wlr_output->scale;
++			continue;
++		}
++		if (output->wlr_output->scale != scale) {
++			return false;
++		}
++		stacked |= box.y != y;
++	}
++	return stacked;
++}
++
+ /* The output's rectangle in layout coordinates and in X space */
+ static bool
+ output_boxes(struct server *server, struct output *output, struct wlr_box *box, struct wlr_box *xbox)
+@@ -59,6 +91,14 @@ output_boxes(struct server *server, struct output *output, struct wlr_box *box,
+ 	}
+ 	int width, height;
+ 	wlr_output_transformed_resolution(output->wlr_output, &width, &height);
++	if (outputs_stacked(server)) {
++		struct wlr_box all;
++		wlr_output_layout_get_box(server->output_layout, NULL, &all);
++		float scale = output->wlr_output->scale;
++		*xbox = (struct wlr_box){(int)lroundf((box->x - all.x) * scale),
++			(int)lroundf((box->y - all.y) * scale), width, height};
++		return true;
++	}
+ 	/*
+ 	 * Side by side in pixels. Win32's 0,0 is the top-left of the primary
+ 	 * monitor, and XP's desktop window starts at the top-left of the

@@ -1,0 +1,29 @@
+Subject: [PATCH] backend/libinput: give pointers their WL_OUTPUT screen
+
+The RG DS touchscreens reach the compositor as absolute pointers; without
+this each one was stretched across both screens.
+---
+diff --git a/backend/libinput/pointer.c b/backend/libinput/pointer.c
+index 1fe3d47..75011a0 100644
+--- a/backend/libinput/pointer.c
++++ b/backend/libinput/pointer.c
+@@ -1,5 +1,6 @@
+ #include <assert.h>
+ #include <libinput.h>
++#include <string.h>
+ #include <wlr/interfaces/wlr_pointer.h>
+ #include "backend/libinput.h"
+ 
+@@ -11,6 +12,12 @@ void init_device_pointer(struct wlr_libinput_input_device *dev) {
+ 	const char *name = get_libinput_device_name(dev->handle);
+ 	struct wlr_pointer *wlr_pointer = &dev->pointer;
+ 	wlr_pointer_init(wlr_pointer, &libinput_pointer_impl, name);
++
++	// udev's WL_OUTPUT: which screen an absolute pointer belongs to
++	const char *output_name = libinput_device_get_output_name(dev->handle);
++	if (output_name != NULL) {
++		wlr_pointer->output_name = strdup(output_name);
++	}
+ }
+ 
+ struct wlr_libinput_input_device *device_from_pointer(

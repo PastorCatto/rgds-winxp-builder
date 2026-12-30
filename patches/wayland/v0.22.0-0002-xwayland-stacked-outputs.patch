@@ -1,0 +1,65 @@
+Subject: [PATCH] xwayland-scale: keep a stacked arrangement in X space
+
+Two screens one above another (Anbernic RG DS) were placed side by side for
+Xwayland clients. When outputs are stacked and share one scale, X space now
+follows the output layout. (win4wine v0.22.0 counts positions from the
+primary output on both sides, so no other change is needed.)
+---
+diff --git a/src/xwayland-scale.c b/src/xwayland-scale.c
+index 5616153..b5e607b 100644
+--- a/src/xwayland-scale.c
++++ b/src/xwayland-scale.c
+@@ -46,6 +46,38 @@ comes_before(struct server *server, struct output *other, const struct wlr_box *
+ 	return obox->x < box->x || (obox->x == box->x && other < output);
+ }
+ 
++/*
++ * Whether the outputs are arranged one above another (the two screens of a
++ * handheld), all at one scale: X space then keeps their arrangement.
++ */
++static bool
++outputs_stacked(struct server *server)
++{
++	struct output *output;
++	bool found = false, stacked = false;
++	int y = 0;
++	float scale = 1;
++	wl_list_for_each(output, &server->outputs, link) {
++		struct wlr_box box;
++		if (!output->wlr_output->enabled) {
++			continue;
++		}
++		wlr_output_layout_get_box(server->output_layout, output->wlr_output, &box);
++		if (wlr_box_empty(&box)) {
++			continue;
++		}
++		if (!found) {
++			found = true, y = box.y, scale = output->wlr_output->scale;
++			continue;
++		}
++		if (output->wlr_output->scale != scale) {
++			return false;
++		}
++		stacked |= box.y != y;
++	}
++	return stacked;
++}
++
+ /* The output's rectangle in layout coordinates and in X space */
+ static bool
+ output_boxes(struct server *server, struct output *output, struct wlr_box *box, struct wlr_box *xbox)
+@@ -59,6 +91,14 @@ output_boxes(struct server *server, struct output *output, struct wlr_box *box,
+ 	}
+ 	int width, height;
+ 	wlr_output_transformed_resolution(output->wlr_output, &width, &height);
++	if (outputs_stacked(server)) {
++		struct wlr_box all;
++		wlr_output_layout_get_box(server->output_layout, NULL, &all);
++		float scale = output->wlr_output->scale;
++		*xbox = (struct wlr_box){(int)lroundf((box->x - all.x) * scale),
++			(int)lroundf((box->y - all.y) * scale), width, height};
++		return true;
++	}
+ 	/*
+ 	 * Side by side in pixels. Win32's 0,0 is the top-left of the primary
+ 	 * monitor, and XP's desktop window starts at the top-left of the
