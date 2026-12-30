@@ -270,17 +270,22 @@ def main():
         total_pct = 5
         open(LOG_PATH, "w").write("=== RG DS Windows 7 Stage 2 Log ===\n")
 
-        # Atomic rollback safety: clean up any partial prior Stage 2 run, while keeping completed assets/prefix!
+        # Atomic rollback safety: NEVER keep a half-created/corrupt prefix!
+        # Only consider prefix ready if BOTH w4w win7 create AND w4w win7 stage completed cleanly.
         assets_dir = os.path.join(W4W_DIR, ".local/assets-win7")
         prefix_dir = os.path.join(W4W_DIR, ".local/prefix-win7")
         assets_ready = os.path.exists(os.path.join(assets_dir, "media.json"))
-        prefix_ready = os.path.exists(os.path.join(prefix_dir, "system.reg"))
-        if os.path.exists(INPROG_MARKER):
+        prefix_ready = (
+            os.path.exists(os.path.join(prefix_dir, ".rgds-stage2-prefix-complete"))
+            and os.path.exists(os.path.join(prefix_dir, "win7-shell.json"))
+            and os.path.exists(os.path.join(prefix_dir, ".w7-registry-version"))
+        )
+        if os.path.exists(INPROG_MARKER) or (os.path.exists(prefix_dir) and not prefix_ready):
             if not assets_ready and os.path.exists(assets_dir):
-                push_log("Detected interrupted extraction — rolling back partial assets...")
+                push_log("Detected incomplete extraction — rolling back partial assets...")
                 shutil.rmtree(assets_dir, ignore_errors=True)
             if not prefix_ready and os.path.exists(prefix_dir):
-                push_log("Detected interrupted prefix setup — rolling back partial prefix...")
+                push_log("Detected incomplete/corrupt prefix — rolling back cleanly...")
                 shutil.rmtree(prefix_dir, ignore_errors=True)
         open(INPROG_MARKER, "w").write(str(int(time.time())) + "\n")
 
@@ -384,6 +389,7 @@ def main():
                 "mv -f .local/wine-box64/bin/wineserver.real .local/wine-box64/bin/wineserver && "
                 "env -u DISPLAY -u XAUTHORITY \"$HOME/win4wine/.local/bin/w4w\" win7 stage \"$HOME/win4wine/.local/prefix-win7\" "
                 "--wine \"$HOME/win4wine/.local/wine-box64/bin/wine\" && "
+                "touch \"$HOME/win4wine/.local/prefix-win7/.rgds-stage2-prefix-complete\" && "
                 "rm -rf .local/tmp"
             )
             run_logged(["su", "-", DEFAULT_USER, "-c", create_script], on_line=push_log)
