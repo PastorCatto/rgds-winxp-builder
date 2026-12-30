@@ -249,10 +249,11 @@ fi
 # Enable RG DS services + Stage 1 First-Boot Wizard (LightDM enabled automatically at end of Stage 3!)
 systemctl enable NetworkManager.service rgds-touch2mouse.service rgds-gamepad.service rgds-audio-init.service rgds-leds.service rgds-firstboot.service
 if [ "$(cat /var/lib/rgds-setup/os 2>/dev/null || echo xp)" = "win7" ]; then
-    # Build ARM64 RK817 battery bridge + native Aero frames & supervisor inside chroot
+    # Build ARM64 RK817 battery bridge + native Aero frames, supervisor & first-logon w7-splash inside chroot
     apt-get install -y --no-install-recommends gcc libc6-dev pkg-config \
         libxcb1-dev libxcb-composite0-dev libxcb-damage0-dev libxcb-present-dev \
-        libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-randr0-dev libglib2.0-dev
+        libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-randr0-dev \
+        libglib2.0-dev libpango1.0-dev libcairo2-dev libgdk-pixbuf-2.0-dev libx11-dev libxcursor-dev
     if [ -f /usr/local/src/librgds-power.c ]; then
         gcc -shared -fPIC -O2 -o /usr/local/lib/librgds-power.so /usr/local/src/librgds-power.c -ldl
         echo "Mains" > /etc/rgds-mains-type
@@ -269,7 +270,34 @@ if [ "$(cat /var/lib/rgds-setup/os 2>/dev/null || echo xp)" = "win7" ]; then
             "$W4W/session/shells.c" "$W4W/session/prefix-update.c" "$W4W/session/w4w.c" \
             $(pkg-config --cflags --libs xcb xcb-randr glib-2.0) -lm
     fi
-    apt-get purge -y gcc libc6-dev pkg-config "libxcb*-dev" libglib2.0-dev || true
+    if [ -f "$W4W/greeter/w7-splash.c" ]; then
+        python3 - "$W4W/greeter/w7-splash.c" <<'PYEOF'
+import sys
+p = sys.argv[1]
+s = open(p).read()
+needle = "return res_string(winlogon, word == SPLASH_LOGON ? 1002 : 1003);"
+patch = """if (word == SPLASH_LOGON) {
+        const char *home = g_get_home_dir();
+        if (home) {
+            char *flag = g_build_filename(home, ".config", "win4wine", ".first-logon", NULL);
+            if (g_file_test(flag, G_FILE_TEST_EXISTS)) {
+                unlink(flag);
+                g_free(flag);
+                return g_strdup("Preparing your desktop...");
+            }
+            g_free(flag);
+        }
+    }
+    return res_string(winlogon, word == SPLASH_LOGON ? 1002 : 1003);"""
+if needle in s and ".first-logon" not in s:
+    open(p, "w").write(s.replace(needle, patch, 1))
+PYEOF
+        gcc -O2 -I"$W4W/greeter" -I"$W4W/session" -o "$W4W/.local/bridge/w7-splash" \
+            "$W4W/greeter/w7-splash.c" "$W4W/greeter/w7logon.c" "$W4W/greeter/pixbuf.c" \
+            "$W4W/greeter/welcome.c" "$W4W/greeter/res.c" "$W4W/greeter/xwin.c" "$W4W/greeter/splash.c" \
+            $(pkg-config --cflags --libs pangocairo gdk-pixbuf-2.0 x11 xcursor) -ldl -lm
+    fi
+    apt-get purge -y gcc libc6-dev pkg-config "libxcb*-dev" libglib2.0-dev libpango1.0-dev libcairo2-dev libgdk-pixbuf-2.0-dev libx11-dev libxcursor-dev || true
     apt-get autoremove -y || true
     systemctl disable rgds-bootmgr.service 2>/dev/null || true
 else

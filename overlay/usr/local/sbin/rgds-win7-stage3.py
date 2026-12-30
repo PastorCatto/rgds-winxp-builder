@@ -147,6 +147,8 @@ def apply_oobe_settings(username, hostname, password, swatch_argb, transparent, 
         for fname in ("win7-session.json", "session.json"):
             with open(os.path.join(cfg_dir, fname), "w") as f:
                 json.dump(session_cfg, f, indent=2)
+    # One-shot marker so the very first logon splash shows "Preparing your desktop..."
+    open(os.path.join(home_dir, ".config/win4wine/.first-logon"), "w").write("1\n")
     # Re-run session/install.sh --win7 if username changed so /usr/local/bin/windows7-shell-session points cleanly
     sess_install = os.path.join(w4w_dir, "session/install.sh")
     if os.path.exists(sess_install):
