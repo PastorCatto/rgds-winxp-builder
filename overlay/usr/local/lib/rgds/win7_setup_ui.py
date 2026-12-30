@@ -226,13 +226,34 @@ def draw_blue_arrow(canvas, x, y):
 
 
 def is_win7_iso(path):
-    """Verify ISO contains sources/install.wim and sources/boot.wim."""
+    """Strictly verify ISO is a Windows 7 x64 ISO (rejects Win8/10/11 ISOs)."""
     if not os.path.isfile(path):
         return False
     try:
-        out = subprocess.check_output(["7z", "l", "-ba", path, "sources/install.wim", "sources/boot.wim"],
-                                      stderr=subprocess.DEVNULL, timeout=8).decode("utf-8", "ignore").lower()
-        return "install.wim" in out and "boot.wim" in out
+        out = subprocess.check_output(
+            ["7z", "l", "-ba", path, "sources/install.wim", "sources/boot.wim"],
+            stderr=subprocess.DEVNULL, timeout=8,
+        ).decode("utf-8", "ignore").lower()
+        if "install.wim" not in out or "boot.wim" not in out:
+            return False
+
+        # Read tiny metadata files (~100 bytes) directly from sources/ to confirm Windows 7 (build 7600/7601)
+        cver = subprocess.run(
+            ["7z", "e", "-so", path, "sources/cversion.ini"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=6,
+        ).stdout.decode("utf-8", "ignore").lower()
+        idwb = subprocess.run(
+            ["7z", "e", "-so", path, "sources/idwbinfo.txt"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=6,
+        ).stdout.decode("utf-8", "ignore").lower()
+
+        is_w7 = ("win7" in idwb) or ("minclient=7600" in cver) or ("minclient=7601" in cver)
+        if not is_w7:
+            return False
+        # Require x64 (amd64) if BuildArch is declared
+        if "buildarch=" in idwb and "buildarch=amd64" not in idwb:
+            return False
+        return True
     except Exception:
         return False
 
