@@ -264,8 +264,8 @@ if [ "$(cat /var/lib/rgds-setup/os 2>/dev/null || echo xp)" = "win7" ]; then
             $(pkg-config --cflags --libs xcb xcb-composite xcb-damage xcb-present xcb-render xcb-shape xcb-xfixes) -lm
     fi
     if [ -f "$W4W/session/supervisor.c" ]; then
-        # Hold the Windows 7 Welcome / "Preparing your desktop..." splash 15s after taskbar maps
-        # using sleep_seconds(15) right before hide_welcome() so it ALWAYS closes cleanly!
+        # Play the Windows 7 logon chime when taskbar maps, count 15s for desktop/Aero
+        # to finish settling, then cleanly dismiss the Welcome / Preparing screen!
         python3 - "$W4W/session/supervisor.c" <<'PYEOF'
 import sys
 p = sys.argv[1]
@@ -273,10 +273,10 @@ s = open(p).read()
 needle = """                hide_welcome();
                 if (attempt == 1)
                     play_logon_sound();"""
-patch = """                sleep_seconds(15);
-                hide_welcome();
-                if (attempt == 1)
-                    play_logon_sound();"""
+patch = """                if (attempt == 1)
+                    play_logon_sound();
+                sleep_seconds(15);
+                hide_welcome();"""
 if needle in s and "sleep_seconds(15);" not in s:
     open(p, "w").write(s.replace(needle, patch, 1))
 PYEOF
