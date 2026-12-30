@@ -130,14 +130,16 @@ def configure_win7_registry_and_session():
     subprocess.run(["chown", "-R", f"{DEFAULT_USER}:{DEFAULT_USER}", os.path.join(USER_HOME, ".config")], check=False)
     subprocess.run(["chown", "-R", f"{DEFAULT_USER}:{DEFAULT_USER}", os.path.join(W4W_DIR, ".local/state")], check=False)
 
-    # Configure LightDM for win7-greeter + windows7-shell
+    # Configure stacked 640x480 dual displays, 1:1 touch, LightDM greeter OSK, and win7-greeter!
+    if os.path.exists("/usr/local/sbin/rgds-configure-displays.sh"):
+        subprocess.run(["/usr/local/sbin/rgds-configure-displays.sh", "--primary", "bottom", "--session", "x11"],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     os.makedirs("/etc/lightdm/lightdm.conf.d", exist_ok=True)
-    with open("/etc/lightdm/lightdm.conf.d/50-rgds-win7.conf", "w") as f:
+    with open("/etc/lightdm/lightdm.conf.d/96-rgds-win7.conf", "w") as f:
         f.write(
             "[Seat:*]\n"
             "greeter-session=win7-greeter\n"
             "user-session=windows7-shell\n"
-            "display-setup-script=/usr/local/sbin/rgds-configure-displays.sh\n"
         )
 
 
