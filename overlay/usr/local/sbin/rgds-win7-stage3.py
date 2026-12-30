@@ -100,6 +100,17 @@ def apply_oobe_settings(username, hostname, password, swatch_argb, transparent, 
                 pass
         if os.path.isdir(os.path.dirname(h_link)):
             os.symlink(new_home, h_link)
+        # Also rewrite wine-box64/{lib,share,win4wine-patches} symlinks so wine.inf resolves cleanly!
+        for sub in ("lib", "share", "win4wine-patches"):
+            src_sub = os.path.join(w4w_local, "wine-install", sub)
+            dst_sub = os.path.join(w4w_local, "wine-box64", sub)
+            if os.path.exists(src_sub) and os.path.isdir(os.path.dirname(dst_sub)):
+                try:
+                    if os.path.lexists(dst_sub):
+                        os.unlink(dst_sub)
+                    os.symlink(src_sub, dst_sub)
+                except OSError:
+                    pass
 
     if password:
         subprocess.run(["chpasswd"], input=f"{active_user}:{password}\n", text=True, check=False)
