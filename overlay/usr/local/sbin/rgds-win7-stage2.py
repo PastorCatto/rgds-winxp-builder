@@ -31,7 +31,12 @@ W4W_DIR = f"{USER_HOME}/win4wine"
 
 
 def run_logged(cmd, env=None, cwd=None, on_line=None, as_user=None):
-    full_cmd = ["sudo", "-u", as_user, "-H"] + cmd if as_user else cmd
+    if as_user:
+        # Preserve TMPDIR through sudo so w4w uses on-disk temp instead of small /tmp tmpfs!
+        env_prefix = [f"TMPDIR={env['TMPDIR']}"] if (env and "TMPDIR" in env) else []
+        full_cmd = ["sudo", "-u", as_user, "-H"] + (["env"] + env_prefix if env_prefix else []) + cmd
+    else:
+        full_cmd = cmd
     with open(LOG_PATH, "a") as lf:
         lf.write(f"\n$ {' '.join(full_cmd)}\n")
         lf.flush()
@@ -284,7 +289,13 @@ def main():
         w4w = os.path.join(W4W_DIR, ".local/bin/w4w")
         assets_dir = os.path.join(W4W_DIR, ".local/assets-win7")
         prefix_dir = os.path.join(W4W_DIR, ".local/prefix-win7")
-        run_logged([w4w, "extract-win7", iso_path, assets_dir], cwd=W4W_DIR, as_user=DEFAULT_USER, on_line=push_log)
+        tmp_dir = os.path.join(W4W_DIR, ".local/tmp")
+        os.makedirs(tmp_dir, exist_ok=True)
+        subprocess.run(["chown", f"{DEFAULT_USER}:{DEFAULT_USER}", tmp_dir], check=False)
+        disk_env = os.environ.copy()
+        disk_env["TMPDIR"] = tmp_dir
+        run_logged([w4w, "extract-win7", iso_path, assets_dir], cwd=W4W_DIR, env=disk_env, as_user=DEFAULT_USER, on_line=push_log)
+        shutil.rmtree(tmp_dir, ignore_errors=True)
         expand_pct = 100
         total_pct = 70
         # Extract genuine basebrd.dll logos + img0.jpg + oobe/background.bmp so bottom screen shows real logo!
@@ -295,10 +306,13 @@ def main():
         step_idx = 2
         total_pct = 75
         draw_ui()
+        os.makedirs(tmp_dir, exist_ok=True)
+        subprocess.run(["chown", f"{DEFAULT_USER}:{DEFAULT_USER}", tmp_dir], check=False)
         create_cmd = [w4w, "win7", "create", assets_dir, prefix_dir, "--home", USER_HOME]
         if os.path.exists(wine_wrap):
             create_cmd += ["--wine", wine_wrap]
-        run_logged(create_cmd, cwd=W4W_DIR, as_user=DEFAULT_USER, on_line=push_log)
+        run_logged(create_cmd, cwd=W4W_DIR, env=disk_env, as_user=DEFAULT_USER, on_line=push_log)
+        shutil.rmtree(tmp_dir, ignore_errors=True)
         # Install LightDM windows7-shell session & win7-greeter system-wide
         sess_install = os.path.join(W4W_DIR, "session/install.sh")
         if os.path.exists(sess_install):

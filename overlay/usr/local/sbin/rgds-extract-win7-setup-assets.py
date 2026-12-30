@@ -114,7 +114,9 @@ def extract_fast(iso_path):
 def extract_boot_orb(iso_path):
     """Extract genuine 105-frame Windows 7 boot orb from sources/boot.wim -> bootres.dll -> Plymouth theme."""
     os.makedirs(PLYMOUTH_DIR, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="rgds-w7boot-") as td:
+    disk_tmp = "/var/lib/rgds-setup/tmp"
+    os.makedirs(disk_tmp, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="rgds-w7boot-", dir=disk_tmp) as td:
         if not _run_7z(["e", "-y", f"-o{td}", iso_path, "sources/boot.wim"]):
             return False
         boot_wim = os.path.join(td, "boot.wim")
