@@ -352,6 +352,8 @@ def main():
                 "rm -f .local/prefix-win7/dosdevices/h:: .local/prefix-win7/dosdevices/H:: && "
                 "ln -sfn \"$HOME\" .local/prefix-win7/dosdevices/h: && "
                 "mv -f .local/wine-box64/bin/wineserver.real .local/wine-box64/bin/wineserver && "
+                "env -u DISPLAY -u XAUTHORITY \"$HOME/win4wine/.local/bin/w4w\" win7 stage \"$HOME/win4wine/.local/prefix-win7\" "
+                "--wine \"$HOME/win4wine/.local/wine-box64/bin/wine\" && "
                 "rm -rf .local/tmp"
             )
             run_logged(["su", "-", DEFAULT_USER, "-c", create_script], on_line=push_log)
