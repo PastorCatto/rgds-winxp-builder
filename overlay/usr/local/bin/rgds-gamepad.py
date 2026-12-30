@@ -114,7 +114,8 @@ def adjust_dual_brightness(step_pct):
         cur_b = int(open(os.path.join(dirs[0], "brightness")).read().strip())
     except Exception:
         return
-    step = max(1, int(round(max_b * (step_pct / 100.0))))
+    mag = max(1, int(round(max_b * (abs(step_pct) / 100.0))))
+    step = mag if step_pct >= 0 else -mag
     min_b = max(1, int(round(max_b * 0.05)))  # Never go pitch black (avoid soft-lock!)
     new_b = max(min_b, min(max_b, cur_b + step))
     for d in dirs:
