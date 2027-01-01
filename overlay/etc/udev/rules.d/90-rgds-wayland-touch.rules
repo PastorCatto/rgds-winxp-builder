@@ -1,0 +1,3 @@
+# Which screen each touch bridge belongs to, for Wayland compositors.
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="rgds-pointer-top", ENV{WL_OUTPUT}="DSI-2"
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="rgds-pointer-bottom", ENV{WL_OUTPUT}="DSI-1"

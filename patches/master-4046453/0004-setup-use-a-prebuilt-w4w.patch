@@ -1,0 +1,24 @@
+diff --git a/scripts/setup.sh b/scripts/setup.sh
+index 2c1a9fa..7d3e79a 100755
+--- a/scripts/setup.sh
++++ b/scripts/setup.sh
+@@ -839,7 +839,9 @@ w4w_release() {
+     chmod 755 "$w4w"
+     printf 'w4w: the %s release'"'"'s build\n' "$release_tag"
+ }
+-if [[ $distro != nixos ]] && ! w4w_release; then
++if [[ -x $w4w ]]; then
++    printf 'w4w: using prebuilt %s\n' "$w4w"
++elif [[ $distro != nixos ]] && ! w4w_release; then
+     # (w4w/build.sh --go: a Go as new as w4w/go.mod asks, in PATH or one of the
+     # distribution's versioned ones)
+     if ! "$root/w4w/build.sh" --go >/dev/null; then
+@@ -1179,7 +1181,7 @@ fi
+ step 'Bridge'
+ # bridge_current DIR: DIR is a bridge of this checkout's sources whose programs
+ # find their libraries here. Built on Debian 13; older systems build it.
+-bridge_state=$("$root/bridge-wm/build.sh" --state) || bridge_state=
++bridge_state=${RGDS_BRIDGE_STATE:-$("$root/bridge-wm/build.sh" --state 2>/dev/null || true)}
+ bridge_current() {
+     local program magic found
+     [[ -n $bridge_state && $(cat "$1/win4wine-sources" 2>/dev/null) == "$bridge_state" ]] || return 1

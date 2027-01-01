@@ -1,0 +1,47 @@
+diff --git a/session/supervisor.c b/session/supervisor.c
+index 3813394..9e93b3a 100644
+--- a/session/supervisor.c
++++ b/session/supervisor.c
+@@ -1290,6 +1290,8 @@ static char **agent_command(void)
+     return command;
+ }
+ 
++#define WAYLAND_LOCK "/usr/local/bin/rgds-lock.py"
++
+ /* The shell's lock screen, or NULL. XP's (greeter/xp-lock.c) is kept ready
+  * (session/screen.c's standby); Windows 7's and ReactOS's
+  * (greeter/shell-lock.c) start when the screen locks, so that they take no
+@@ -1298,6 +1300,9 @@ static char **lock_command(void)
+ {
+     if (!S.lock_screen)
+         return NULL;
++    /* On Wayland, LightDM's logon screen over the session (RG DS). */
++    if (S.compositor)
++        return strv_new(WAYLAND_LOCK, NULL);
+     char **command = NULL;
+     if (S.shell->name) {
+         char *program = bridge("shell-lock");
+@@ -1351,7 +1356,7 @@ static void start_guard(void)
+     char **agent = agent_command();
+     ScreenConfig c = { .prefix = S.prefix, .ipc = S.ipc, .logs = S.state, .env = S.env, .saver_command = saver,
+                        .idle_command = idle_command, .lock_command = lock, .logind_command = logind,
+-                       .agent_command = agent, .dpms = S.compositor ? 0 : S.dpms, .standby = S.xp, .win7 = S.win7, .batteries = -1 };
++                       .agent_command = agent, .dpms = S.compositor ? 0 : S.dpms, .standby = S.xp && !S.compositor, .win7 = S.win7, .batteries = -1 };
+     S.guard = screen_new(&c);
+     screen_start(S.guard);
+     g_strfreev(saver);
+@@ -2732,10 +2737,11 @@ static void setup(const char *config_path)
+     S.win7 = S.shell->name && !strcmp(S.shell->name, "win7");
+     S.win2k = S.shell->name && !strcmp(S.shell->name, "win2k");
+     S.guarded = true;
+-    /* On Wayland only the permission prompt: an X client neither knows when the
+-     * user is idle nor can lock the screen there. */
++    /* On Wayland no screen saver: an X client does not know when the user is
++     * idle there. It cannot lock the screen either, but LightDM can. */
+     S.screen_saver = !S.compositor && json_truthy(S.config, "screen_saver", true);
+-    S.lock_screen = !S.compositor && json_truthy(S.config, "lock_screen", true) && is_file(LOCK_PAM);
++    S.lock_screen = json_truthy(S.config, "lock_screen", true) &&
++        (S.compositor ? is_executable(WAYLAND_LOCK) && g_getenv("XDG_SEAT_PATH") : is_file(LOCK_PAM));
+     S.lock_on_suspend = json_truthy(S.config, "lock_on_suspend", true);
+     /* A password prompt when Linux wants an administrator's (session/polkit-agent.c). */
+     S.permission_prompt = json_truthy(S.config, "permission_prompt", true);

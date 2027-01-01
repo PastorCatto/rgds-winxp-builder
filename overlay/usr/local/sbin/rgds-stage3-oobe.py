@@ -145,17 +145,7 @@ def finalize_system(display_name, password, pic_name, unified_mode):
         shutil.copy2(pic_src, f"/var/lib/AccountsService/icons/{BASE_USER}")
         os.chmod(f"/var/lib/AccountsService/icons/{BASE_USER}", 0o644)
 
-    # Keep Wine UseXRandR=N so XP Explorer & Start Menu span cleanly without low-res warnings,
-    # while X11 RandR honors ~/.config/rgds-display-mode ("split" = 2x 640x480, "unified" = 640x960).
-    subprocess.run(
-        ["su", "-", BASE_USER, "-c",
-         'for PFX in ~/win4wine/.local/shared ~/win4wine/.local/shells/xp; do '
-         '  [ -d "$PFX" ] || continue; '
-         '  env -u DISPLAY WINEPREFIX="$PFX" ~/win4wine/.local/wine-box64/bin/wine reg add '
-         '    "HKCU\\\\Software\\\\Wine\\\\X11 Driver" /v UseXRandR /t REG_SZ /d N /f >/dev/null 2>&1 || true; '
-         'done'],
-        check=False,
-    )
+    # The X11 session's screen layout ("split" = 2x 640x480, "unified" = 640x960)
     cfg_dir = os.path.join(f"/home/{BASE_USER}", ".config")
     os.makedirs(cfg_dir, exist_ok=True)
     mode_file = os.path.join(cfg_dir, "rgds-display-mode")

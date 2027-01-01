@@ -121,6 +121,9 @@ apt-get install -y --no-install-recommends \
     retroarch retroarch-assets libretro-core-info \
     libretro-desmume libretro-mgba libretro-snes9x libretro-gambatte libretro-genesisplusgx libretro-nestopia
 
+# The RK817 battery shim (see its source); build-essential is here to stay.
+gcc -shared -fPIC -O2 -o /usr/local/lib/librgds-power.so /usr/local/src/librgds-power.c -ldl
+
 # Samba is started on demand by win4wine only when folders are shared
 systemctl disable smbd.service nmbd.service 2>/dev/null || true
 # Use NetworkManager (nmcli) so Windows XP Wireless Network Connection & OOBE manage real Wi-Fi

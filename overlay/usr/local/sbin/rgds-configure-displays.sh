@@ -10,7 +10,7 @@
 set -euo pipefail
 
 PRIMARY_CHOICE="bottom"
-SESSION_MODE="x11"
+SESSION_MODE=""
 while (($#)); do
     case "$1" in
         --primary) PRIMARY_CHOICE="${2:-bottom}"; shift 2 ;;
@@ -18,6 +18,12 @@ while (($#)); do
         *) echo "Usage: $0 [--primary bottom|top] [--session x11|wayland]" >&2; exit 2 ;;
     esac
 done
+
+# Without --session, keep the kind of session that logs on now
+if [ -z "$SESSION_MODE" ]; then
+    SESSION_MODE="x11"
+    grep -qs '^user-session=.*wayland' /etc/lightdm/lightdm.conf.d/95-xp-greeter.conf && SESSION_MODE="wayland"
+fi
 
 # Verified from rk3568-anbernic-rg-ds.dtb: dsi@fe060000 = DSI-1 (bottom), dsi@fe070000 = DSI-2 (top)
 TOP_OUT="DSI-2"

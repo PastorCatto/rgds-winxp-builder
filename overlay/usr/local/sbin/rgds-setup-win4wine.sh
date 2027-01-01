@@ -72,6 +72,8 @@ if [ ! -f "$DEST/.local/shells/xp/xp-shell.json" ]; then
         --home "$HOME" --wine "$DEST/.local/wine-box64/bin/wine"
     touch "$DEST/.local/shells/xp/.theme-pending"
 fi
+/usr/local/sbin/rgds-power-hook.sh "$DEST/.local/wine-box64/bin/wine"
+if [ -x "$DEST/.local/labwc-install/bin/labwc" ]; then export RGDS_PREBUILT_LABWC=1; fi
 scripts/setup.sh \
     --shell xp \
     --media "$ISO" \
@@ -86,9 +88,9 @@ echo "=== [5/5] Configuring RG DS stacked dual-screen layout (primary=$PRIMARY_C
 for PFX in "$DEST/.local/shared" "$DEST/.local/shells/xp"; do
     [ -d "$PFX" ] || continue
     env -u DISPLAY WINEPREFIX="$PFX" "$DEST/.local/wine-box64/bin/wine" reg add "HKCU\\Software\\Wine\\Drivers" /v Audio /t REG_SZ /d alsa /f >/dev/null 2>&1 || true
-    env -u DISPLAY WINEPREFIX="$PFX" "$DEST/.local/wine-box64/bin/wine" reg add "HKCU\\Software\\Wine\\X11 Driver" /v UseXRandR /t REG_SZ /d N /f >/dev/null 2>&1 || true
 done
-/usr/local/sbin/rgds-configure-displays.sh --primary "$PRIMARY_CHOICE" --session x11
+/usr/local/sbin/rgds-configure-displays.sh --primary "$PRIMARY_CHOICE" --session wayland
+/usr/local/sbin/rgds-xp-shortcuts.sh || true
 
 echo
 echo "Done! Reboot to launch into the Windows XP logon screen."

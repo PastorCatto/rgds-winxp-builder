@@ -1,0 +1,49 @@
+Subject: [PATCH] xptray: a USB charger and an averaged current
+
+The RG DS's RK817 charger is of type "USB" and its gauge has current_avg only:
+plugged in and full showed as running on battery, and there was no time
+remaining.
+---
+diff --git a/xp-explorer/helpers/xptray.c b/xp-explorer/helpers/xptray.c
+index 9ee192d..614d1b0 100644
+--- a/xp-explorer/helpers/xptray.c
++++ b/xp-explorer/helpers/xptray.c
+@@ -716,7 +716,8 @@ static void poll_power(void)
+ {
+     static LISTING supplies;
+     long long energy = 0, full = 0, power = 0;
+-    int batteries = 0, count = list_directory(L"Z:\\sys\\class\\power_supply\\*", &supplies);
++    int batteries = 0, mains = 0, discharging = 0;
++    int count = list_directory(L"Z:\\sys\\class\\power_supply\\*", &supplies);
+     battery = -1;
+     on_ac = 0;
+     charging = 0;
+@@ -730,6 +731,7 @@ static void poll_power(void)
+         if (!read_text(path, text, sizeof(text))) continue;
+         if (!strcmp(text, "Mains"))
+         {
++            mains = 1;
+             if (read_number(directory, L"online", 0)) on_ac = 1;
+         }
+         else if (!strcmp(text, "Battery") && read_number(directory, L"present", 1))
+@@ -740,13 +742,19 @@ static void poll_power(void)
+             batteries++;
+             energy += read_number(directory, L"energy_now", read_number(directory, L"charge_now", 0));
+             full += read_number(directory, L"energy_full", read_number(directory, L"charge_full", 0));
+-            power += llabs(read_number(directory, L"power_now", read_number(directory, L"current_now", 0)));
++            /* Some gauges (Rockchip RK817) have only an averaged current. */
++            power += llabs(read_number(directory, L"power_now",
++                           read_number(directory, L"current_now", read_number(directory, L"current_avg", 0))));
+             swprintf(path, MAX_PATH, L"%ls\\status", directory);
+             if (read_text(path, text, sizeof(text)) && !strcmp(text, "Charging")) charging = 1;
++            else if (!strcmp(text, "Discharging")) discharging = 1;
+             if (battery < 0) battery = (int)read_number(directory, L"capacity", -1);
+         }
+     }
+     if (!batteries) return;
++    /* A charger need not be of type "Mains" (USB-C handhelds, as the RG DS):
++     * a battery that is not draining says there is power. */
++    if (!mains && !discharging) on_ac = 1;
+     if (full > 0) battery = (int)(energy * 100 / full);
+     if (battery > 100) battery = 100;
+     if (!on_ac && !charging && power > 0) minutes_left = (int)(energy * 60 / power);

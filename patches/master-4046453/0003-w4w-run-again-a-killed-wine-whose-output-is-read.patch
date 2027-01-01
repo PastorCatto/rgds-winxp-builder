@@ -1,0 +1,102 @@
+diff --git a/w4w/internal/xputil/capture_test.go b/w4w/internal/xputil/capture_test.go
+new file mode 100644
+index 0000000..c075641
+--- /dev/null
++++ b/w4w/internal/xputil/capture_test.go
+@@ -0,0 +1,40 @@
++package xputil
++
++import (
++	"os"
++	"path/filepath"
++	"testing"
++)
++
++// A wine that reads its input, answers, and is killed as it exits the first
++// KILLS times, as wineserver does to a slow one.
++func killedWine(t *testing.T, kills string) (wine, count string) {
++	dir := t.TempDir()
++	wine, count = filepath.Join(dir, "wine"), filepath.Join(dir, "count")
++	script := "#!/bin/sh\nread line\necho x >> " + count + "\necho \"ok $line\"\n" +
++		"[ $(wc -l < " + count + ") -le " + kills + " ] && kill -9 $$\nexit 0\n"
++	if err := os.WriteFile(wine, []byte(script), 0o755); err != nil {
++		t.Fatal(err)
++	}
++	return wine, count
++}
++
++func TestCaptureRunsAKilledWineAgain(t *testing.T) {
++	for _, c := range []struct {
++		kills  string
++		status int
++		runs   int
++	}{{"0", 0, 1}, {"1", 0, 2}, {"9", -9, captureTries}} {
++		wine, count := killedWine(t, c.kills)
++		input := "a.lnk\n"
++		out, _, status := Capture(nil, 0, &input, false, wine)
++		ran, err := os.ReadFile(count)
++		if err != nil {
++			t.Fatal(err)
++		}
++		// The answer of the last try alone, with the input read afresh each time.
++		if out != "ok a.lnk\n" || status != c.status || len(ran)/2 != c.runs {
++			t.Errorf("killed %s times: %q, status %d, %d runs", c.kills, out, status, len(ran)/2)
++		}
++	}
++}
+diff --git a/w4w/internal/xputil/xputil.go b/w4w/internal/xputil/xputil.go
+index 38e20b8..1ba4c37 100644
+--- a/w4w/internal/xputil/xputil.go
++++ b/w4w/internal/xputil/xputil.go
+@@ -4,10 +4,12 @@
+ package xputil
+ 
+ import (
++	"fmt"
+ 	"os"
+ 	"os/exec"
+ 	"path/filepath"
+ 	"strings"
++	"syscall"
+ 	"time"
+ 	"unicode/utf8"
+ 
+@@ -69,15 +71,33 @@ func RunQuiet(env []string, check bool, timeout time.Duration, cmd ...string) in
+ // strictly), and the status. INPUT, when not nil, is the program's stdin.
+ func Capture(env []string, timeout time.Duration, input *string, replace bool, cmd ...string) (string, string, int) {
+ 	var out, errOut strings.Builder
+-	o := winerun.Opts{Env: env, Timeout: timeout, Stdout: &out, Stderr: &errOut}
+-	if input != nil {
+-		o.Stdin = strings.NewReader(*input)
++	var status int
++	// winerun.Run does not run again a program whose input or output is kept.
++	// Here each try starts with both afresh, and a Wine program that SIGKILL or
++	// SIGSEGV ends as it exits (see winerun.Run) has to be run again all the
++	// same. What runs here queries, or saves shortcuts over themselves.
++	for try := 1; ; try++ {
++		out.Reset()
++		errOut.Reset()
++		o := winerun.Opts{Env: env, Timeout: timeout, Stdout: &out, Stderr: &errOut}
++		if input != nil {
++			o.Stdin = strings.NewReader(*input)
++		}
++		var err error
++		status, err = winerun.Run(o, cmd...)
++		Must(err)
++		killed := status == -int(syscall.SIGKILL) || status == -int(syscall.SIGSEGV)
++		if !killed || filepath.Base(cmd[0]) != "wine" || try == captureTries {
++			break
++		}
++		fmt.Fprintf(os.Stderr, "Signal %d ended %q; running it again\n", -status, cmd)
+ 	}
+-	status, err := winerun.Run(o, cmd...)
+-	Must(err)
+ 	return decode(out.String(), replace), decode(errOut.String(), replace), status
+ }
+ 
++// captureTries is how often Capture starts a Wine program that a signal ends.
++const captureTries = 3
++
+ func decode(s string, replace bool) string {
+ 	if replace {
+ 		s = textenc.UTF8Replace([]byte(s))

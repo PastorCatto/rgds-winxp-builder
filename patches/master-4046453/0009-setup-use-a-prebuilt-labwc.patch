@@ -1,0 +1,17 @@
+diff --git a/scripts/setup.sh b/scripts/setup.sh
+index 7d3e79a..cf7135f 100755
+--- a/scripts/setup.sh
++++ b/scripts/setup.sh
+@@ -659,7 +659,11 @@ else
+         cups cups-client printer-driver-cups-pdf system-config-printer
+         locales
+     )
+-    if [[ $wayland == yes ]]; then
++    # RG DS: an image that ships labwc built sets RGDS_PREBUILT_LABWC, so that
++    # first boot needs neither the compiler nor a network.
++    if [[ $wayland == yes && -n ${RGDS_PREBUILT_LABWC:-} ]]; then
++        packages+=(xwayland wlr-randr)
++    elif [[ $wayland == yes ]]; then
+         packages+=(
+             # labwc and wlroots (wayland/build.sh), Xwayland, the outputs' settings
+             build-essential pkg-config

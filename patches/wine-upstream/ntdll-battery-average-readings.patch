@@ -1,0 +1,50 @@
+Subject: [PATCH] ntdll: Read batteries that only report averages
+
+A Rockchip RK817 (Anbernic RG DS) has voltage_avg and current_avg but no
+voltage_now or current_now, and its charger is of type "USB", not "Mains".
+The capacity came out as 0, which GetSystemPowerStatus() takes for 100 %, and
+the machine always seemed to be on mains.
+
+Use the averaged readings when the instantaneous ones are missing, and take a
+discharging battery without a "Mains" supply as running on battery.
+
+Source: Linux's Documentation/ABI/testing/sysfs-class-power and this file.
+Applies to Wine 11.0 after win4wine's ntdll-battery-energy-units.patch.
+---
+--- a/dlls/ntdll/unix/system.c
++++ b/dlls/ntdll/unix/system.c
+@@ -4191,6 +4191,7 @@
+     char s[16], path[64];
+     BOOL found_ac = FALSE;
+     LONG64 voltage; /* microvolts */
++    int current;    /* microamperes */
+ 
+     bs->AcOnLine = TRUE;
+     if (!d) return STATUS_SUCCESS;
+@@ -4236,10 +4237,15 @@
+                 }
+                 else
+                 {
++                    /* Some gauges (Rockchip RK817) have only averaged readings. */
+                     voltage = get_sys_int(path, "voltage_now");
++                    if (!voltage) voltage = get_sys_int(path, "voltage_avg");
+                     bs->MaxCapacity = get_sys_int(path, "charge_full") * voltage / 1e9;
+                     bs->RemainingCapacity = get_sys_int(path, "charge_now") * voltage / 1e9;
+-                    bs->Rate = -get_sys_int(path, "current_now") * voltage / 1e9;
++                    current = get_sys_str(path, "current_now", s) ? atoi(s) : get_sys_int(path, "current_avg");
++                    /* The sign of the current varies between drivers. */
++                    if (bs->Discharging) current = abs(current);
++                    bs->Rate = -current * voltage / 1e9;
+                 }
+                 if (!bs->Charging && (LONG)bs->Rate < 0)
+                     bs->EstimatedTime = 3600 * bs->RemainingCapacity / -(LONG)bs->Rate;
+@@ -4250,6 +4256,9 @@
+     }
+ 
+     closedir(d);
++    /* A charger need not be of type "Mains" (USB-C handhelds): the battery
++     * draining says there is no power connected. */
++    if (!found_ac && bs->Discharging) bs->AcOnLine = FALSE;
+     return STATUS_SUCCESS;
+ }
+ 

@@ -1,0 +1,42 @@
+diff --git a/scripts/box64-wine.sh b/scripts/box64-wine.sh
+index 6405e1b..5ace5d2 100755
+--- a/scripts/box64-wine.sh
++++ b/scripts/box64-wine.sh
+@@ -66,6 +66,10 @@ for name in wine wineserver; do
+         # Box64 prints its version and settings when each program starts.
+         printf 'export BOX64_LOG="${BOX64_LOG:-0}"\n'
+         printf 'export WINELOADER=%q WINESERVER=%q\n' "$directory/bin/wine" "$directory/bin/wineserver"
++        # Without it Wine starts a 32-bit program given on the command line
++        # through a start.exe that waits as long as the program runs: under
++        # Box64, some 80 MB each. A WINEARCH already set is kept.
++        printf 'export WINEARCH="${WINEARCH:-wow64}"\n'
+         printf 'exec %q %q "$@"\n' "$box64" "$install/bin/$name"
+     } > "$directory/bin/$name"
+     chmod 755 "$directory/bin/$name"
+diff --git a/tests/box64_wine.py b/tests/box64_wine.py
+index 82011ca..2fad231 100755
+--- a/tests/box64_wine.py
++++ b/tests/box64_wine.py
+@@ -36,7 +36,7 @@ class Box64WineTests(unittest.TestCase):
+             # Wine's x86-64 programs, which the stand-in box64 runs as scripts.
+             executable(self.install / 'bin' / name,
+                        f'#!/bin/sh\necho "{name} $BOX64_RAN|$WINELOADER|$WINESERVER|$BOX64_LD_LIBRARY_PATH|$*"\n'
+-                       'echo "PATH=$PATH" >&2\n')
++                       'echo "PATH=$PATH" >&2\necho "WINEARCH=$WINEARCH" >&2\n')
+         for arch in ('i386-windows', 'x86_64-windows'):
+             dll = self.install / 'lib/wine' / arch / 'win4wine-controls.dll'
+             dll.parent.mkdir(parents=True)
+@@ -73,6 +73,13 @@ class Box64WineTests(unittest.TestCase):
+             self.assertEqual(line.strip(), f'{name} yes|{self.out}/bin/wine|{self.out}/bin/wineserver|'
+                                            f'{self.libs}:/extra|a b c')
+ 
++    def test_winearch(self):
++        self.run_script(self.install, self.out, '--box64', self.box64)
++        unset = {k: v for k, v in os.environ.items() if k != 'WINEARCH'}
++        for env, arch in ((unset, 'wow64'), (dict(unset, WINEARCH='win64'), 'win64')):
++            done = subprocess.run([str(self.out / 'bin/wine')], capture_output=True, text=True, env=env, check=True)
++            self.assertIn(f'WINEARCH={arch}', done.stderr.splitlines())
++
+     def test_session_environment(self):
+         if not os.access(WINE, os.X_OK):
+             self.skipTest(f'{WINE} is not built (bridge-wm/build.sh)')

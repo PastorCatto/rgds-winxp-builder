@@ -779,6 +779,17 @@ def main():
     if not bus:
         sys.exit(1)
 
+    def osk_from_tray(*args):
+        # A tap on the tray left the keyboard focus on XP's taskbar, where what
+        # the on-screen keyboard types would be lost: give it back to the window.
+        with xctl.lock:
+            win = xctl.get_target_window()
+            launch_osk(*args)
+            if win:
+                xctl._activate(win)
+                xctl.x11.XFlush(xctl.cmd_dpy)
+        return False
+
     def osk_menu():
         return [
             mi(1, "Show / Hide Keyboard (L2)"),
@@ -790,13 +801,13 @@ def main():
 
     def on_osk_click(mid):
         if mid == 1:
-            launch_osk("--toggle")
+            osk_from_tray("--toggle")
         elif mid == 3:
-            launch_osk()
+            osk_from_tray()
         elif mid == 4:
-            launch_osk("--top")
+            osk_from_tray("--top")
         elif mid == 5:
-            launch_osk("--pad")
+            osk_from_tray("--pad")
         return False
 
     def screen_menu():
@@ -838,7 +849,7 @@ def main():
     osk_item = TrayItem(
         bus, "/RgdsOskItem", "/RgdsOskMenu",
         "rgds-osk", "Touch Keyboard (L2)", "Tap to toggle on-screen keyboard",
-        KB_ICON, False, lambda: (launch_osk("--toggle"), False)[1], osk_menu, on_osk_click,
+        KB_ICON, False, lambda: osk_from_tray("--toggle"), osk_menu, on_osk_click,
     )
     screen_item = TrayItem(
         bus, "/RgdsScreenItem", "/RgdsScreenMenu",

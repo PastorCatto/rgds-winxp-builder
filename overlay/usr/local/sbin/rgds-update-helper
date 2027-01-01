@@ -1,0 +1,95 @@
+#!/bin/bash
+# The root part of Windows Update on the RG DS: Debian's and Armbian's official
+# package updates, the kernel, boot loader and firmware among them.
+#
+#   rgds-update-helper check              refresh the package lists and print
+#                                         "pkg NAME VERSION KIND" for what is waiting
+#   rgds-update-helper list               the same from the lists as they are;
+#                                         needs no root
+#   rgds-update-helper install NAME...    update those, following the log
+#
+# A NAME is taken only if apt itself lists it as waiting. A package held with
+# apt-mark stays held.
+set -euo pipefail
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C.UTF-8 DEBIAN_FRONTEND=noninteractive
+
+UNIT=rgds-windows-update
+LOG=/var/log/rgds-windows-update.log
+RESULT=/run/$UNIT.result
+SELECT=/run/$UNIT.select
+BOARD='^(linux-image|linux-dtb|linux-u-boot|armbian-bsp|armbian-firmware|firmware-)'
+APT=(apt-get -o DPkg::Lock::Timeout=300)
+
+usage() { echo "usage: rgds-update-helper check | list | install NAME..." >&2; exit 2; }
+
+# "NAME VERSION ORIGIN..." for every installed package with a newer version
+# ("upgrade" never removes a package).
+waiting() {
+    "${APT[@]}" -s upgrade --with-new-pkgs |
+        sed -n 's/^Inst \([^ ]*\) \[[^]]*\] (\([^ ]*\) \([^)]*\)).*/\1 \2 \3/p'
+}
+
+# What is waiting, as "pkg NAME VERSION KIND".
+listing() {
+    waiting | awk -v board="$BOARD" '{
+        kind = "software"
+        if ($0 ~ /[Ss]ecurity/) kind = "security"
+        if ($1 ~ board) kind = "hardware"
+        print "pkg", $1, $2, kind
+    }'
+}
+
+[[ $# -ge 1 ]] || usage
+case $1 in
+check)
+    [[ $# == 1 ]] || usage
+    "${APT[@]}" update >&2
+    listing
+    ;;
+list)
+    [[ $# == 1 ]] || usage
+    listing
+    ;;
+install)
+    [[ $# -ge 2 ]] || usage
+    shift
+    # A service of its own, so that closing the window or logging off does not
+    # stop apt half way.
+    if ! systemctl is-active -q "$UNIT"; then
+        : > "$LOG"
+        rm -f "$RESULT"
+        names=$(waiting | cut -d' ' -f1)
+        for name in "$@"; do
+            [[ $name =~ ^[a-z0-9][a-z0-9+.-]+$ ]] && grep -q -x -F -- "$name" <<< "$names" ||
+                { echo "not a waiting update: $name" >&2; exit 2; }
+        done
+        printf '%s\n' "$@" > "$SELECT"
+        systemd-run --quiet --collect --unit="$UNIT" /usr/local/sbin/rgds-update-helper apply
+    fi
+    tail -n +1 -f "$LOG" &
+    follow=$!
+    while systemctl is-active -q "$UNIT"; do sleep 1; done
+    sleep 1
+    kill "$follow" 2>/dev/null || true
+    [[ ! -f /run/reboot-required ]] || echo "reboot-required"
+    [[ $(cat "$RESULT" 2>/dev/null) == ok ]]
+    ;;
+apply)
+    # (run by "install", as the service)
+    exec >> "$LOG" 2>&1
+    echo failed > "$RESULT"
+    dpkg --configure -a --force-confdef --force-confold
+    mapfile -t names < "$SELECT"
+    # "install" marks what it names as chosen by hand: keep apt's own record.
+    mapfile -t automatic < <(apt-mark showauto "${names[@]}")
+    "${APT[@]}" -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold \
+        --only-upgrade --no-remove install "${names[@]}"
+    [[ ${#automatic[@]} == 0 ]] || apt-mark auto "${automatic[@]}" >/dev/null
+    # Armbian's kernel packages do not always ask for the restart themselves.
+    ! printf '%s\n' "${names[@]}" | grep -E "$BOARD" >/dev/null || touch /run/reboot-required
+    echo ok > "$RESULT"
+    ;;
+*)
+    usage
+    ;;
+esac

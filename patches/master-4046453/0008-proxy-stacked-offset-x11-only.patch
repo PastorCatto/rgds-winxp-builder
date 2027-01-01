@@ -1,0 +1,51 @@
+diff --git a/bridge-wm/proxy.c b/bridge-wm/proxy.c
+index f781eeb..4bd8b05 100644
+--- a/bridge-wm/proxy.c
++++ b/bridge-wm/proxy.c
+@@ -160,15 +160,32 @@ static void utf8_to_wchar(const char *src, WCHAR *dst, int dst_len)
+     free(tmp);
+ }
+ 
++/* What to add to a window manager's position to get the Win32 one. The X11
++ * session's WM counts from the X root's top-left corner, but Win32's 0,0 is the
++ * primary monitor's, lower on stacked screens. The Wayland session's compositor
++ * converts itself. */
++static POINT wm_offset(void)
++{
++    static int labwc = -1;
++    POINT offset = {0, 0};
++    if (labwc < 0) labwc = GetEnvironmentVariableW(L"WIN4WINE_LABWC_ENV", NULL, 0) != 0;
++    if (!labwc)
++    {
++        offset.x = GetSystemMetrics(SM_XVIRTUALSCREEN);
++        offset.y = GetSystemMetrics(SM_YVIRTUALSCREEN);
++    }
++    return offset;
++}
++
+ static void geometry_command(HWND hwnd, unsigned long xid)
+ {
+     RECT r;
+-    POINT pt = {0, 0};
++    POINT pt = {0, 0}, offset = wm_offset();
+     char data[160];
+     GetClientRect(hwnd, &r);
+     ClientToScreen(hwnd, &pt);
+     snprintf(data, sizeof(data), "geometry %lx %ld %ld %ld %ld\n", xid,
+-             pt.x, pt.y, r.right, r.bottom);
++             pt.x - offset.x, pt.y - offset.y, r.right, r.bottom);
+     write_command(data);
+ }
+ 
+@@ -1100,7 +1117,10 @@ static BOOL geometry_line(const char *line, unsigned long *xid, long long *x, lo
+         *x < -65535 || *x > 65535 || *y < -65535 || *y > 65535 ||
+         ax < -65535 || ax > 65535 || ay < -65535 || ay > 65535 ||
+         (*maximized != 0 && *maximized != 1)) return FALSE;
+-    SetRect(workarea, ax, ay, ax + aw, ay + ah);
++    POINT offset = wm_offset();
++    *x += offset.x;
++    *y += offset.y;
++    SetRect(workarea, ax + offset.x, ay + offset.y, ax + offset.x + aw, ay + offset.y + ah);
+     return TRUE;
+ }
+ 

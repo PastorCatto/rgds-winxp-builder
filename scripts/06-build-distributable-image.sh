@@ -30,7 +30,7 @@ if [ -z "$OUT_NAME" ]; then
     if [ "$OS_MODE" = "win7" ]; then
         OUT_NAME="rgds-win7-byo-iso"
     else
-        OUT_NAME="RGDS-WinXP-BYO-ISO-v1.0"
+        OUT_NAME="RGDS-WinXP-BYO-ISO-v1.1"
     fi
 fi
 
@@ -48,6 +48,17 @@ BRIDGE_CACHE="$CACHE_ROOT/bridge-arm64"
 BRIDGE_WIN7_EXTRA="$CACHE_ROOT/bridge-arm64-win7"
 WINE_AERO_BUILD="$PARENT_DIR/win4wine-aero/.local/wine-build-release"
 BOX64_DEB="$(ls "$CACHE_ROOT"/box64/box64-generic-arm_*.deb 2>/dev/null | head -n1 || true)"
+# XP is upstream win4wine with the RG DS patches, on Wayland. Its compiled
+# parts come from a set-up device (scripts/07-harvest-prebuilt.sh).
+. "$REPO_DIR/scripts/xp-upstream.sh"
+LABWC_CACHE=""
+if [ "$OS_MODE" = "xp" ]; then
+    PREBUILT="$CACHE_ROOT/prebuilt-$XP_LABEL"
+    W4W_BIN="$CACHE_ROOT/$XP_LABEL/w4w-linux-arm64"
+    WINE_CACHE="$CACHE_ROOT/wine-install-$XP_LABEL"
+    BRIDGE_CACHE="$PREBUILT/bridge"
+    LABWC_CACHE="$PREBUILT/labwc-install"
+fi
 MELONDS_SO="$CACHE_ROOT/emulators/libretro/melondsds_libretro.so"
 RA_PACKS_DIR="$CACHE_ROOT/emulators/retroarch-packs"
 
@@ -57,6 +68,17 @@ for req in "$ARMBIAN_XZ" "$WIN4WINE_SRC" "$WINE_CACHE" "$W4W_BIN" "$BOX64_DEB"; 
         exit 1
     fi
 done
+
+if [ "$OS_MODE" = "xp" ]; then
+    for req in "$BRIDGE_CACHE" "$LABWC_CACHE" "$PREBUILT/PATCHES"; do
+        [ -e "$req" ] || { echo "Error: missing $req (run scripts/07-harvest-prebuilt.sh)" >&2; exit 1; }
+    done
+    # Binaries built before a patch changed would silently lack the change
+    if [ "$(cat "$PREBUILT/PATCHES")" != "$(cat "$XP_PATCHES"/*.patch | sha256sum)" ]; then
+        echo "Error: $XP_PATCHES changed since $PREBUILT was made; run scripts/07-harvest-prebuilt.sh" >&2
+        exit 1
+    fi
+fi
 
 BUILD_DIR="$REPO_DIR/work/dist-build"
 DIST_DIR="$REPO_DIR/dist"
@@ -98,8 +120,16 @@ chmod +x "$MNT"/usr/local/bin/* "$MNT"/usr/local/sbin/* 2>/dev/null || true
 STAGE="$MNT/opt/rgds-xp"
 mkdir -p "$STAGE/win4wine"
 cp -f "$BOX64_DEB" "$STAGE/box64-generic-arm.deb"
-rsync -a --delete --exclude='.git' --exclude='.local' \
-    "$WIN4WINE_SRC/" "$STAGE/win4wine/"
+if [ "$OS_MODE" = "xp" ]; then
+    # From the commit, not the working tree, so that only the patches differ
+    git -c safe.directory="$WIN4WINE_SRC" -C "$WIN4WINE_SRC" archive "$XP_BASE" | tar -x -C "$STAGE/win4wine"
+    for p in "$XP_PATCHES"/*.patch; do
+        patch -p1 --forward --fuzz=0 --no-backup-if-mismatch -d "$STAGE/win4wine" -i "$p"
+    done
+else
+    rsync -a --delete --exclude='.git' --exclude='.local' \
+        "$WIN4WINE_SRC/" "$STAGE/win4wine/"
+fi
 mkdir -p "$STAGE/win4wine/.local/bin" "$STAGE/win4wine/.local/wine-install"
 cp -f "$W4W_BIN" "$STAGE/win4wine/.local/bin/w4w"
 chmod 755 "$STAGE/win4wine/.local/bin/w4w"
@@ -125,6 +155,9 @@ if [ -d "$BRIDGE_CACHE" ]; then
     if [ -x "$STAGE/win4wine/bridge-wm/build.sh" ]; then
         "$STAGE/win4wine/bridge-wm/build.sh" --state > "$STAGE/win4wine/.local/bridge/win4wine-sources" || true
     fi
+fi
+if [ -n "$LABWC_CACHE" ]; then
+    rsync -a --delete --chown=root:root "$LABWC_CACHE/" "$STAGE/win4wine/.local/labwc-install/"
 fi
 if [ -f "$MELONDS_SO" ]; then
     mkdir -p "$MNT/etc/skel/.config/retroarch/cores"
@@ -193,12 +226,40 @@ apt-get install -y --no-install-recommends \
     libfreetype6 libfontconfig1 libgnutls30t64 libgl1 libegl1 libasound2t64 libpulse0 libdbus-1-3 libudev1 libcups2t64 libunwind8 \
     libgstreamer1.0-0 libgstreamer-plugins-base1.0-0 \
     gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-ugly gstreamer1.0-libav \
-    libxcb1 libxcb-composite0 libxcb-damage0 libxcb-shape0 libxcb-xtest0 libxcb-randr0 \
+    swayidle wlopm
+        libxcb1 libxcb-composite0 libxcb-damage0 libxcb-shape0 libxcb-xtest0 libxcb-randr0 \
     libxcb-present0 libxcb-render0 libxcb-xfixes0 libwayland-client0 libxkbcommon0 \
     libglib2.0-0 libgdk-pixbuf-2.0-0 libcairo2 libpango-1.0-0 libpangocairo-1.0-0 librsvg2-common \
     xfce4-terminal mousepad chromium \
     retroarch retroarch-assets libretro-core-info \
     libretro-desmume libretro-mgba libretro-snes9x libretro-gambatte libretro-genesisplusgx libretro-nestopia
+
+if [ "$(cat /var/lib/rgds-setup/os)" = "xp" ]; then
+    # Everything setup.sh would otherwise download at first boot, and
+    # what the prebuilt Wayland compositor loads
+    xp_packages="git ca-certificates curl xz-utils
+        libx11-6 libxext6 libxrender1 libxrandr2 libxi6 libxcursor1 libxinerama1 libxcomposite1 libxfixes3
+        libfreetype6 libfontconfig1 libgnutls30t64 libgl1 libegl1 libasound2t64 libpulse0 libdbus-1-3 libudev1 libcups2t64
+        libunwind8 libgstreamer1.0-0 libgstreamer-plugins-base1.0-0
+        gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav
+        cabextract xvfb xauth xserver-xorg x11-xserver-utils x11-xkb-utils xinput xterm
+        swayidle wlopm
+        libxcb1 libxcb-composite0 libxcb-damage0 libxcb-shape0 libxcb-xtest0 libxcb-randr0
+        libxcb-present0 libxcb-render0 libxcb-xfixes0 libwayland-client0 libxkbcommon0
+        libglib2.0-0t64 libgdk-pixbuf-2.0-0 libcairo2 libpango-1.0-0 libpangocairo-1.0-0 librsvg2-common
+        avahi-daemon udisks2 polkitd pkexec libpam-systemd libnss-myhostname
+        gvfs gvfs-backends gvfs-fuse smbclient samba gnome-keyring libpam-gnome-keyring
+        cups cups-client printer-driver-cups-pdf system-config-printer locales
+        lightdm lightdm-gtk-greeter liblightdm-gobject-1-0 p7zip-full pipewire pipewire-pulse wireplumber
+        xwayland wlr-randr libegl-mesa0 libgl1-mesa-dri libgbm1 libgles2 libinput10 libseat1 libdrm2
+        libliftoff0 libdisplay-info2 libpixman-1-0 libpng16-16t64 librsvg2-2 libxml2 libatomic1 libwayland-server0
+        libxcb-dri3-0 libxcb-errors0 libxcb-ewmh2 libxcb-icccm4 libxcb-render-util0 libxcb-res0 libxcb-shm0 libxcb-xinput0"
+    apt-get install -y --no-install-recommends $xp_packages
+    for p in $xp_packages; do
+        dpkg-query -W -f="\${Status}\n" "$p" "${p}t64" 2>/dev/null | grep -q "install ok installed" ||
+            { echo "missing package: $p"; exit 1; }
+    done
+fi
 
 # Symlink system libretro cores into /etc/skel/.config/retroarch/cores
 mkdir -p /etc/skel/.config/retroarch/cores
@@ -248,16 +309,21 @@ fi
 
 # Enable RG DS services + Stage 1 First-Boot Wizard (LightDM enabled automatically at end of Stage 3!)
 systemctl enable NetworkManager.service rgds-touch2mouse.service rgds-gamepad.service rgds-audio-init.service rgds-leds.service rgds-firstboot.service
+# The RK817 battery shim, for XP and Windows 7 alike (see its source). The
+# compiler goes again unless the image had it already.
+had_gcc=$(command -v gcc || true)
+apt-get install -y --no-install-recommends gcc libc6-dev
+gcc -shared -fPIC -O2 -o /usr/local/lib/librgds-power.so /usr/local/src/librgds-power.c -ldl
+if [ -z "$had_gcc" ] && [ "$(cat /var/lib/rgds-setup/os 2>/dev/null || echo xp)" != "win7" ]; then
+    apt-get purge -y gcc libc6-dev
+    apt-get autoremove -y
+fi
 if [ "$(cat /var/lib/rgds-setup/os 2>/dev/null || echo xp)" = "win7" ]; then
     # Build ARM64 RK817 battery bridge + native Aero frames, supervisor & first-logon w7-splash inside chroot
     apt-get install -y --no-install-recommends gcc libc6-dev pkg-config \
         libxcb1-dev libxcb-composite0-dev libxcb-damage0-dev libxcb-present-dev \
         libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-randr0-dev \
         libglib2.0-dev libpango1.0-dev libcairo2-dev libgdk-pixbuf-2.0-dev libx11-dev libxcursor-dev
-    if [ -f /usr/local/src/librgds-power.c ]; then
-        gcc -shared -fPIC -O2 -o /usr/local/lib/librgds-power.so /usr/local/src/librgds-power.c -ldl
-        echo "Mains" > /etc/rgds-mains-type
-    fi
     W4W=/opt/rgds-xp/win4wine
     if [ -f "$W4W/bridge-wm/frames.c" ]; then
         gcc -O2 -o "$W4W/.local/bridge/frames" "$W4W/bridge-wm/frames.c" \

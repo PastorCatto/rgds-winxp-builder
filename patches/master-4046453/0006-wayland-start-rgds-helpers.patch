@@ -1,0 +1,14 @@
+Subject: [PATCH] wayland: start the RG DS tray helpers in the session
+
+labwc runs "autostart" from its configuration directory, which session.sh
+fills from wayland/labwc. The touch keyboard and screen icons were only
+started by the X11 session.
+---
+diff --git a/wayland/labwc/autostart b/wayland/labwc/autostart
+new file mode 100644
+index 0000000..ba00953
+--- /dev/null
++++ b/wayland/labwc/autostart
+@@ -0,0 +1,2 @@
++# Programs the session starts beside the shell. The RG DS adds its tray helpers.
++[ -x /usr/local/bin/rgds-session-autostart.sh ] && /usr/local/bin/rgds-session-autostart.sh

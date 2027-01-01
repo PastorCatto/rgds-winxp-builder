@@ -7,7 +7,7 @@ Runs on Boot 2 right after the native 640x480 Windows XP Professional Plymouth b
   - Bottom screen: 5-step left sidebar (real bmp_104/109/105 icons), time remaining, segmented green XP
     progress bar, AND interactive Luna Network Settings (Wi-Fi via nmcli + touch keyboard) dialog.
   - Background worker: Extracts XP files, creates Box64+Win4Wine prefix (headless wineboot workaround),
-    configures dual displays, ALSA audio, UseXRandR=N, RetroArch, xfce4-terminal, and verifies integrity.
+    configures dual displays, ALSA audio, the Wayland session, RetroArch, xfce4-terminal, and verifies integrity.
   - Advances /var/lib/rgds-setup/state -> "stage3" and performs a clean `sync && sync && systemctl reboot`.
 """
 import importlib.util
@@ -316,6 +316,7 @@ def main():
                 "rm -rf .local/wine-box64 .local/shells/xp .local/shared && "
                 "scripts/box64-wine.sh .local/wine-install .local/wine-box64 --libs /usr/lib/box64-x86_64-linux-gnu && "
                 "sed -i '2i export MALLOC_ARENA_MAX=2' .local/wine-box64/bin/wine .local/wine-box64/bin/wineserver && "
+                "/usr/local/sbin/rgds-power-hook.sh .local/wine-box64/bin/wine && "
                 "cp .local/wine-box64/bin/wineserver .local/wine-box64/bin/wineserver.real && "
                 "cat > .local/wine-box64/bin/wineserver << 'WRAP'\n"
                 "#!/usr/bin/env bash\n"
@@ -393,8 +394,9 @@ def main():
             if bridge_ok:
                 try:
                     run_as_user(
-                        f"cd ~/win4wine && RGDS_BRIDGE_STATE=rgds-prebuilt scripts/setup.sh --shell xp --media '{ISO_PATH}' "
-                        "--wine-install .local/wine-box64 --greeter --dpi 96 --jobs 2 --box64-libs /usr/lib/box64-x86_64-linux-gnu",
+                        f"cd ~/win4wine && RGDS_BRIDGE_STATE=rgds-prebuilt RGDS_PREBUILT_LABWC=1 "
+                        f"scripts/setup.sh --shell xp --media '{ISO_PATH}' "
+                        "--wine-install .local/wine-box64 --greeter --wayland --dpi 96 --jobs 2 --box64-libs /usr/lib/box64-x86_64-linux-gnu",
                         parse_setup_milestones=True,
                     )
                 except Exception:
@@ -415,19 +417,24 @@ def main():
                     f"cd ~/win4wine && rm -f .local/bridge/win4wine-sources && "
                     f"sudo apt-get update && "
                     f"scripts/setup.sh --shell xp --media '{ISO_PATH}' "
-                    "--wine-install .local/wine-box64 --greeter --dpi 96 --jobs 2 --box64-libs /usr/lib/box64-x86_64-linux-gnu",
+                    "--wine-install .local/wine-box64 --greeter --wayland --dpi 96 --jobs 2 --box64-libs /usr/lib/box64-x86_64-linux-gnu",
                     parse_setup_milestones=True,
                 )
 
-            # 6. Apply validated RG DS registry settings (ALSA audio + unified 640x960 UseXRandR=N) & displays
+            # 6. Apply RG DS settings (ALSA audio) and set up the displays for the Wayland session
             set_prog(4, 0.91, 1, "Configuring dual touch, 640x960 & RK817 audio...", "rgds-configure-displays", ceiling=0.95)
             run_as_user(
                 'for PFX in ~/win4wine/.local/shared ~/win4wine/.local/shells/xp; do '
                 '  [ -d "$PFX" ] || continue; '
                 '  env -u DISPLAY WINEPREFIX="$PFX" ~/win4wine/.local/wine-box64/bin/wine reg add "HKCU\\\\Software\\\\Wine\\\\Drivers" /v Audio /t REG_SZ /d alsa /f >/dev/null 2>&1 || true; '
-                '  env -u DISPLAY WINEPREFIX="$PFX" ~/win4wine/.local/wine-box64/bin/wine reg add "HKCU\\\\Software\\\\Wine\\\\X11 Driver" /v UseXRandR /t REG_SZ /d N /f >/dev/null 2>&1 || true; '
-                'done && /usr/local/sbin/rgds-configure-displays.sh --primary bottom --session x11'
+                'done && /usr/local/sbin/rgds-configure-displays.sh --primary bottom --session wayland'
             )
+
+            # Windows Update (Debian's and Armbian's updates) in XP's Start menu
+            try:
+                run_as_user("/usr/local/sbin/rgds-xp-shortcuts.sh")
+            except RuntimeError as ex:   # the system is usable without the shortcut
+                print(ex, flush=True)
 
             # Install prebuilt patched xp-greeter (from bridge) cleanly to /usr/local/libexec/
             if os.path.exists(f"{dest}/.local/bridge/xp-greeter"):
@@ -439,6 +446,8 @@ def main():
             for req in (
                 f"{dest}/.local/wine-install/lib/wine/x86_64-unix/ntdll.so",
                 f"{dest}/.local/shells/xp/drive_c/xp/xp-explorer.exe",
+                f"{dest}/.local/labwc-install/bin/labwc",
+                "/usr/share/wayland-sessions/xp-shell-wayland.desktop",
                 "/usr/local/libexec/win4wine-xp-greeter",
             ):
                 if not os.path.exists(req):

@@ -1,0 +1,8 @@
+[Unit]
+Description=Windows Update notification in the XP tray
+
+[Service]
+ExecStart=/usr/local/bin/rgds-update-notify.py
+# A Windows Update window opened from the shield outlives it.
+KillMode=process
+Nice=10

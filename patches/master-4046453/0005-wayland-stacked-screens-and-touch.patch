@@ -1,0 +1,123 @@
+diff --git a/wayland/patches/labwc/0003-xwayland-stacked-outputs.patch b/wayland/patches/labwc/0003-xwayland-stacked-outputs.patch
+new file mode 100644
+index 0000000..2364b1f
+--- /dev/null
++++ b/wayland/patches/labwc/0003-xwayland-stacked-outputs.patch
+@@ -0,0 +1,65 @@
++Subject: [PATCH] xwayland-scale: keep a stacked arrangement in X space
++
++Two screens one above another (Anbernic RG DS) were placed side by side for
++Xwayland clients. When outputs are stacked and share one scale, X space now
++follows the output layout. (win4wine v0.22.0 counts positions from the
++primary output on both sides, so no other change is needed.)
++---
++diff --git a/src/xwayland-scale.c b/src/xwayland-scale.c
++index 5616153..b5e607b 100644
++--- a/src/xwayland-scale.c
+++++ b/src/xwayland-scale.c
++@@ -46,6 +46,38 @@ comes_before(struct server *server, struct output *other, const struct wlr_box *
++ 	return obox->x < box->x || (obox->x == box->x && other < output);
++ }
++ 
+++/*
+++ * Whether the outputs are arranged one above another (the two screens of a
+++ * handheld), all at one scale: X space then keeps their arrangement.
+++ */
+++static bool
+++outputs_stacked(struct server *server)
+++{
+++	struct output *output;
+++	bool found = false, stacked = false;
+++	int y = 0;
+++	float scale = 1;
+++	wl_list_for_each(output, &server->outputs, link) {
+++		struct wlr_box box;
+++		if (!output->wlr_output->enabled) {
+++			continue;
+++		}
+++		wlr_output_layout_get_box(server->output_layout, output->wlr_output, &box);
+++		if (wlr_box_empty(&box)) {
+++			continue;
+++		}
+++		if (!found) {
+++			found = true, y = box.y, scale = output->wlr_output->scale;
+++			continue;
+++		}
+++		if (output->wlr_output->scale != scale) {
+++			return false;
+++		}
+++		stacked |= box.y != y;
+++	}
+++	return stacked;
+++}
+++
++ /* The output's rectangle in layout coordinates and in X space */
++ static bool
++ output_boxes(struct server *server, struct output *output, struct wlr_box *box, struct wlr_box *xbox)
++@@ -59,6 +91,14 @@ output_boxes(struct server *server, struct output *output, struct wlr_box *box,
++ 	}
++ 	int width, height;
++ 	wlr_output_transformed_resolution(output->wlr_output, &width, &height);
+++	if (outputs_stacked(server)) {
+++		struct wlr_box all;
+++		wlr_output_layout_get_box(server->output_layout, NULL, &all);
+++		float scale = output->wlr_output->scale;
+++		*xbox = (struct wlr_box){(int)lroundf((box->x - all.x) * scale),
+++			(int)lroundf((box->y - all.y) * scale), width, height};
+++		return true;
+++	}
++ 	/*
++ 	 * Side by side in pixels. Win32's 0,0 is the top-left of the primary
++ 	 * monitor, and XP's desktop window starts at the top-left of the
+diff --git a/wayland/patches/labwc/series b/wayland/patches/labwc/series
+index 9433900..297db6b 100644
+--- a/wayland/patches/labwc/series
++++ b/wayland/patches/labwc/series
+@@ -1,2 +1,3 @@
+ 0001-win4wine.patch
+ 0002-win4wine-x-queue.patch
++0003-xwayland-stacked-outputs.patch
+diff --git a/wayland/patches/wlroots/0009-libinput-pointer-output.patch b/wayland/patches/wlroots/0009-libinput-pointer-output.patch
+new file mode 100644
+index 0000000..688d7ef
+--- /dev/null
++++ b/wayland/patches/wlroots/0009-libinput-pointer-output.patch
+@@ -0,0 +1,29 @@
++Subject: [PATCH] backend/libinput: give pointers their WL_OUTPUT screen
++
++The RG DS touchscreens reach the compositor as absolute pointers; without
++this each one was stretched across both screens.
++---
++diff --git a/backend/libinput/pointer.c b/backend/libinput/pointer.c
++index 1fe3d47..75011a0 100644
++--- a/backend/libinput/pointer.c
+++++ b/backend/libinput/pointer.c
++@@ -1,5 +1,6 @@
++ #include <assert.h>
++ #include <libinput.h>
+++#include <string.h>
++ #include <wlr/interfaces/wlr_pointer.h>
++ #include "backend/libinput.h"
++ 
++@@ -11,6 +12,12 @@ void init_device_pointer(struct wlr_libinput_input_device *dev) {
++ 	const char *name = get_libinput_device_name(dev->handle);
++ 	struct wlr_pointer *wlr_pointer = &dev->pointer;
++ 	wlr_pointer_init(wlr_pointer, &libinput_pointer_impl, name);
+++
+++	// udev's WL_OUTPUT: which screen an absolute pointer belongs to
+++	const char *output_name = libinput_device_get_output_name(dev->handle);
+++	if (output_name != NULL) {
+++		wlr_pointer->output_name = strdup(output_name);
+++	}
++ }
++ 
++ struct wlr_libinput_input_device *device_from_pointer(
+diff --git a/wayland/patches/wlroots/series b/wayland/patches/wlroots/series
+index 18e6484..647c72b 100644
+--- a/wayland/patches/wlroots/series
++++ b/wayland/patches/wlroots/series
+@@ -6,3 +6,4 @@
+ 0006-xwayland-set-order.patch
+ 0007-xwayland-state-before-map.patch
+ 0008-xwayland-map-at-association.patch
++0009-libinput-pointer-output.patch
