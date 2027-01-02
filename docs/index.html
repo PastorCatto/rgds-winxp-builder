@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>XP on the RG DS - Home</title>
+<meta name="description" content="Custom firmware that puts a Windows XP desktop on both screens of the Anbernic RG DS, and runs 32-bit and 64-bit PC programs.">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Libre+Franklin:wght@500;600&display=swap">
+<style>
+:root{color-scheme:light}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;padding:10px 0 24px;background:#7b9fdc repeating-linear-gradient(#0000 0 2px,#ffffff1c 2px 4px);color:#222;font:13px/1.5 Tahoma,Verdana,"DejaVu Sans",Geneva,sans-serif}
+#page{width:min(820px,100% - 16px);margin:auto;background:#fff;border:1px solid #0a246a;box-shadow:3px 3px 0 #0a246a55}
+a{color:#03c}a:visited{color:#639}a:hover{color:#f60}
+img{display:block;max-width:100%;height:auto;border:0}
+h1,h2,h3{font-family:"Franklin Gothic Medium","Libre Franklin","Arial Narrow",Arial,sans-serif;font-weight:500;margin:0}
+p{margin:0 0 10px}ul,ol{margin:0 0 10px;padding-left:20px}li{margin-bottom:4px}
+:focus-visible{outline:1px dotted #000;outline-offset:2px}
+
+#top{display:flex;align-items:center;justify-content:space-between;padding:7px 12px;color:#fff;background:linear-gradient(#5a8cf0,#245edc 45%,#1b49b5 50%,#2c68e0)}
+#top b{font:500 21px "Franklin Gothic Medium","Libre Franklin",Arial,sans-serif;text-shadow:1px 1px 1px #0a246a}#top b i{color:#ffc24a;font-style:normal}
+#top a{color:#fff;font-size:12px}
+#tabs{display:flex;flex-wrap:wrap;gap:2px;padding:6px 10px 0;background:#0a3aa0;border-bottom:3px solid #f49b2c}
+#tabs a{padding:6px 15px 5px;border-radius:5px 5px 0 0;border:1px solid #06266e;border-bottom:0;color:#fff;font-weight:bold;text-decoration:none;background:linear-gradient(#85abf5,#3f74df 48%,#2a5dcb 52%,#4a80ea)}
+#tabs a:hover{background:linear-gradient(#ffd993,#f9ac3c 48%,#ee9320 52%,#fbb852);color:#3a2000}
+#tabs a.on{background:linear-gradient(#ffd08a,#f49b2c);color:#3a2000}
+
+#ban{position:relative;height:346px;overflow:hidden;color:#fff;background:linear-gradient(#1457c4,#4b9bf0 60%,#c4e2fb);border-bottom:1px solid #0a246a}
+#ban>svg{position:absolute;inset:0;width:100%;height:100%}
+#ban .tx{position:absolute;left:24px;top:44px;width:400px}
+#ban h1{font-size:42px;line-height:1.05;text-shadow:2px 2px 2px #0a2f7acc}
+#ban p{font-size:14px;margin:10px 0 16px;width:340px;text-shadow:1px 1px 1px #0a2f7a}
+#ban .dv{position:absolute;right:26px;top:14px;width:330px;filter:drop-shadow(4px 5px 3px #0006)}
+.dv div{position:relative;background:linear-gradient(#5a616e,#2b2f38);padding:8px 74px;border:1px solid #15181e;box-shadow:inset 1px 1px #8d95a4}
+.dv .a{border-radius:12px 12px 2px 2px}.dv .b{border-radius:2px 2px 14px 14px;margin-top:5px}
+.dv span{display:block;aspect-ratio:4/3;overflow:hidden;border:2px solid #0b0d11}.dv .b img{transform:translateY(-50%)}
+.dv svg{position:absolute;inset:0;width:100%;height:100%}
+.btn{display:inline-block;padding:6px 16px;margin:0 6px 6px 0;border:1px solid #1d4d0c;border-radius:4px;font-weight:bold;text-decoration:none;color:#fff!important;text-shadow:1px 1px 1px #1d4d0c;background:linear-gradient(#a5dc8a,#4fae2f 46%,#358f18 52%,#62bd40);box-shadow:inset 0 0 0 1px #ffffff55}
+.btn:hover{filter:brightness(1.1)}.btn.o{border-color:#9a5300;text-shadow:1px 1px 1px #9a5300;background:linear-gradient(#ffd79a,#f5a133 46%,#e98a12 52%,#f9b75a)}
+
+#crumb{padding:4px 12px;font-size:11px;background:#ece9d8;border-bottom:1px solid #b9b5a0;color:#555}
+#cols{display:grid;grid-template-columns:186px 1fr}
+#side{padding:12px 10px;background:linear-gradient(#7ba2e7,#6375d6)}
+details{margin-bottom:14px}
+summary{list-style:none;cursor:pointer;display:flex;justify-content:space-between;align-items:center;padding:5px 8px 5px 11px;font-weight:bold;color:#215dc6;border-radius:5px 5px 0 0;background:linear-gradient(90deg,#fff,#c6d3f7)}
+summary::-webkit-details-marker{display:none}
+summary:hover{color:#428eff}
+summary::after{content:"\00bb";transform:rotate(90deg);width:17px;height:17px;line-height:14px;text-align:center;border:1px solid #b6c6ee;border-radius:50%;background:#fff}
+details[open] summary::after{transform:rotate(-90deg)}
+.pn{padding:9px 10px;background:#d6dff7;border:1px solid #fff;border-top:0;font-size:12px}
+.pn a{display:block;padding:3px 0;color:#215dc6;text-decoration:none}.pn a:hover{color:#428eff;text-decoration:underline}
+.pn p{margin-bottom:8px}.pn p:last-child{margin:0}
+#main{padding:16px 18px 6px}
+h2{font-size:23px;color:#0a3aa0;border-bottom:1px solid #a9bfe8;padding-bottom:3px;margin:0 0 10px}
+section{margin-bottom:26px}
+h3{font-size:16px;color:#d2690a;margin:0 0 3px}
+.th{border:1px solid #7f9db9;padding:3px;background:#fff;display:block;text-align:center;font-size:11px}
+.th img{width:100%;margin-bottom:3px}.th:hover{border-color:#f49b2c;background:#fff4de}
+.r{float:right;width:172px;margin:0 0 8px 14px}
+.three{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}
+
+#tour{border:1px solid #7f9db9;background:#ece9d8}
+#tour .bar{padding:4px 8px;color:#fff;font-weight:bold;background:linear-gradient(#0a5ae0,#2b7cf5 12%,#0a55d8 60%,#0846b8)}
+#tour .bd{display:grid;grid-template-columns:270px 1fr;gap:14px;padding:12px}
+#tour .bd>img{border:1px solid #7f9db9}
+#tour button{display:block;width:100%;text-align:left;font:bold 12px Tahoma,Verdana,sans-serif;padding:8px 10px;margin-bottom:5px;color:#111;cursor:pointer;border:1px solid #003c74;border-radius:3px;background:linear-gradient(#fff,#ecebe5 86%,#d6d0c5)}
+#tour button:hover{box-shadow:inset 0 0 0 2px #fbc761}#tour button[aria-pressed=true]{box-shadow:inset 0 0 0 2px #a9c4f2;background:#dfe8fa}
+#cap{margin:12px 0 0;min-height:5em}
+
+table{width:100%;border-collapse:collapse;margin-bottom:10px}
+th{background:linear-gradient(#5a8cf0,#245edc);color:#fff;text-align:left}th,td{border:1px solid #a9bfe8;padding:5px 7px;vertical-align:top}tr:nth-child(odd) td{background:#eef3fd}
+.flow{display:grid;grid-template-columns:1.3fr auto 1fr auto 1fr auto .8fr;gap:5px;align-items:center;text-align:center;padding:10px;margin-bottom:12px;background:#eef3fd;border:1px solid #a9bfe8;font-size:11px;line-height:1.35}
+.flow b{display:block;font-size:14px}.flow div{padding:8px 4px;border-radius:5px;border:1px solid #0005;color:#fff;box-shadow:inset 0 0 0 1px #fff5;text-shadow:1px 1px 1px #0006}
+.flow i{font:bold 18px Arial;color:#f08a12}
+.f1{background:linear-gradient(#f59d6b,#cf4a10)}.f2{background:linear-gradient(#c8618a,#8c1d40)}.f3{background:linear-gradient(#9a7be0,#5330a5)}.f4{background:linear-gradient(#7a8498,#242b3a)}
+.tip{padding:8px 10px;border:1px solid #000;border-radius:6px;background:#ffffe1;font-size:12px;margin:0 0 10px}
+.new{display:inline-block;padding:0 4px;font:bold 10px Verdana,sans-serif;color:#fff;background:#e0301e;border-radius:2px}
+.up{font-size:11px;text-align:right;margin:4px 0 0;clear:both}
+#foot{border-top:3px solid #245edc;padding:10px 14px;background:#ece9d8;font-size:11px;color:#444;text-align:center}
+.bdg{display:flex;flex-wrap:wrap;gap:6px;justify-content:center;margin-bottom:10px}
+.bdg span{width:88px;height:31px;display:grid;place-content:center;font:bold 9px/1.15 Verdana,sans-serif;color:#fff;border:2px outset #ccc}
+
+@media(max-width:700px){
+ #cols{grid-template-columns:1fr}#side{order:2}
+ #ban>svg g{display:none}
+ #ban{height:auto;padding:22px 16px 20px}#ban .tx,#ban .dv{position:relative;inset:auto;width:auto}#ban .dv{max-width:330px;margin:12px auto 0}#ban h1{font-size:36px}#ban p{width:auto}
+ #tour .bd{grid-template-columns:1fr}#tour .bd>img{width:100%;max-width:330px;margin:auto}
+ body{font-size:14px}.flow{grid-template-columns:1fr}.flow i{transform:rotate(90deg);line-height:1}
+ #tabs a{padding:9px 11px}.r{width:42%}#top a{display:none}#main{padding:14px 12px}
+}
+</style>
+</head>
+<body>
+<div id="page">
+<div id="top"><b>XP on the <i>RG DS</i></b><a href="https://github.com/PastorCatto/rgds-winxp-builder">Project site on GitHub</a></div>
+<nav id="tabs"><a class="on" href="#page">Home</a><a href="#tour">Take the tour</a><a href="#programs">PC programs</a><a href="#games">Games</a><a href="#install">Install</a><a href="https://github.com/PastorCatto/rgds-winxp-builder/releases">Downloads</a></nav>
+
+<header id="ban">
+  <svg viewBox="0 0 820 292" preserveAspectRatio="xMidYMax slice" aria-hidden="true">
+    <defs><linearGradient id="g" x2="0" y2="1"><stop stop-color="#b1dd55"/><stop offset="1" stop-color="#4f9a1e"/></linearGradient><linearGradient id="k" x2="0" y2="1"><stop stop-color="#82c432"/><stop offset="1" stop-color="#2f7410"/></linearGradient><filter id="s"><feGaussianBlur stdDeviation="3"/></filter></defs>
+    <g fill="#fff" filter="url(#s)" opacity=".85"><ellipse cx="470" cy="52" rx="62" ry="13"/><ellipse cx="452" cy="42" rx="28" ry="15"/><ellipse cx="770" cy="110" rx="80" ry="16"/><ellipse cx="788" cy="94" rx="36" ry="20"/><ellipse cx="400" cy="176" rx="60" ry="8"/></g>
+    <path fill="#8fb9d8" d="M0 236q140-26 300-6t520-16v78H0z"/><path fill="url(#g)" d="M0 250c170-54 330-30 500-4s240 2 320-12v58H0z"/><path fill="url(#k)" d="M0 276c160 6 300-30 480-20s260 20 340 8v28H0z"/>
+  </svg>
+  <div class="tx"><h1>The PC you grew up with. Now it folds.</h1><p>Windows XP on both screens of your Anbernic RG DS. Open the Start menu, install a program, play some Pinball.</p><a class="btn" href="https://github.com/PastorCatto/rgds-winxp-builder/releases">Download</a><a class="btn o" href="#tour">Take the tour</a></div>
+  <div class="dv"><div class="a"><span><img src="images/site/hero.webp" alt="Space Cadet Pinball on the top screen and the Start menu on the bottom screen"></span></div>
+  <div class="b"><span><img src="images/site/hero.webp" alt=""></span><svg viewBox="0 0 330 150" aria-hidden="true" fill="#111318"><path d="M31 34h12v12h12v12H43v12H31V58H19V46h12z"/><circle cx="293" cy="39" r="6.5"/><circle cx="293" cy="65" r="6.5"/><circle cx="280" cy="52" r="6.5"/><circle cx="306" cy="52" r="6.5"/><circle cx="37" cy="102" r="13"/><circle cx="293" cy="102" r="13"/></svg></div></div>
+</header>
+<div id="crumb">You are here: Home</div>
+
+<div id="cols">
+<aside id="side">
+  <details open><summary>Site tasks</summary><div class="pn"><a href="#tour">Take the tour</a><a href="#programs">Run PC programs</a><a href="#games">Play games</a><a href="#install">Install it</a></div></details>
+  <details open><summary>What's new</summary><div class="pn"><p><b>In the next release</b> <span class="new">NEW</span><br>Crate game library, Performance Tuner, a new touch keyboard, and DS and N64 emulators.</p><p><b>29 December 2026</b><br><a style="display:inline" href="https://github.com/PastorCatto/rgds-winxp-builder/releases">Version 1.0</a> released.</p></div></details>
+  <details open><summary>You will need</summary><div class="pn"><p>An Anbernic RG DS</p><p>A microSD card, 16 GB or more</p><p>Your own Windows XP Professional SP3 disc image (32-bit)</p></div></details>
+  <details open><summary>Other places</summary><div class="pn"><a href="https://github.com/win4wine/win4wine">Win4Wine</a><a href="https://www.winehq.org/">Wine</a><a href="https://github.com/ptitSeb/box64">Box64</a><a href="https://www.armbian.com/">Armbian</a><a href="https://github.com/beebono/DSperate">DSperate</a><a href="https://mupen64plus.org/">Mupen64Plus</a><a href="https://www.retroarch.com/">RetroArch</a><a href="https://github.com/rozniak/xfce-winxp-tc">xfce-winxp-tc</a></div></details>
+</aside>
+
+<main id="main">
+<section><h2>Start. It's right where you left it.</h2>
+<p>This isn't a theme. It's the real XP shell, taken from your own disc during setup, running over Linux and laid out for two touchscreens. Tap to click. Hold your finger down to right-click. Close the lid when the bus comes.</p>
+<div id="tour"><div class="bar">Screenshot tour</div><div class="bd"><img id="pic" src="images/site/start.webp" width="640" height="960" alt="The Start menu on the RG DS"><div><div id="pick"></div><p id="cap" aria-live="polite">Your name, your picture, your programs. Just tap Start.</p></div></div></div>
+</section>
+
+<section id="programs"><h2>Double-click setup.exe. Go on.</h2>
+<a class="th r" href="images/site/installers.webp"><img src="images/site/installers.webp" alt="Notepad++ setup above and PuTTY setup below">Click to enlarge</a>
+<p>It runs <b>real PC programs, 32-bit and 64-bit</b>, from their ordinary Windows installers. Nobody had to make a handheld version.</p>
+<ol><li>Download an .exe or .msi, or copy one from a USB drive.</li><li>Double-click it. Next, Next, Finish.</li><li>Find it under Start, All Programs.</li></ol>
+<h3>How does it work?</h3>
+<p>PC programs are made for Intel and AMD processors, and for Windows. The RG DS has neither: it has an ARM chip and runs Linux. So two translators work together while the program runs.</p>
+<div style="clear:both"></div>
+<div class="flow"><div class="f1"><b>PC program</b>x86 (32-bit) or x64 (64-bit)</div><i>&#9658;</i><div class="f2"><b>Wine</b>answers its Windows calls</div><i>&#9658;</i><div class="f3"><b>Box64</b>turns PC code into ARM code</div><i>&#9658;</i><div class="f4"><b>RG DS</b>runs it</div></div>
+<p>32-bit programs use Wine's WoW64 mode, the same idea 64-bit Windows uses for them, so both kinds run side by side. The desktop takes this route too: XP's own Explorer is a 32-bit PC program. Linux programs such as Chromium are made for ARM and need no translation.</p>
+<table><tr><th>Will it run?</th><th>What to expect</th></tr>
+<tr><td><b>Feels at home</b></td><td>Editors, utilities, classic 2D games and the programs that came with XP. We installed and ran Notepad++ (64-bit) and PuTTY (32-bit), and Pinball starts up fine.</td></tr>
+<tr><td><b>Worth a try</b></td><td>3D games and large programs. Translation costs speed, and there are four small processor cores and 3 GB of memory. Some programs need extras such as .NET installed first.</td></tr>
+<tr><td><b>Leave it on the PC</b></td><td>Anything that needs its own Windows driver, kernel-level anti-cheat or a modern graphics card.</td></tr></table>
+<p class="up"><a href="#page">Back to top</a></p></section>
+
+<section id="games"><h2>Work's done. Press Play.</h2>
+<a class="th r" href="images/site/crate.webp"><img src="images/site/crate.webp" alt="Crate game library with three test programs">Click to enlarge</a>
+<h3>Crate</h3><p>All your games in one tidy window, as if it came on a 2003 cover disc. Pick one and it opens the right emulator: DSperate for DS on both screens, Mupen64Plus for N64, RetroArch for the classics.</p>
+<h3>Performance Tuner</h3><p>Need more speed, or more battery? Turn the dials: processor and graphics clocks, cores and live temperatures. <a href="images/site/tuner.webp">See a screenshot</a>.</p>
+<p class="tip"><b>Tip:</b> No games are included. Copy your own backups to the ROMs folder, zipped or not, and press Rescan.</p>
+<p class="up"><a href="#page">Back to top</a></p></section>
+
+<section id="install"><h2>Your old XP disc has one more job.</h2>
+<ol><li><b>Write the card.</b> Put the image on a microSD card with Raspberry Pi Imager or balenaEtcher. This erases the card.</li><li><b>Add your disc image.</b> Copy your Windows XP Professional SP3 ISO to the card's boot partition or a USB drive, and name it <b>WindowsXPSP3.iso</b>.</li><li><b>Switch on.</b> Follow setup to the desktop.</li></ol>
+<div class="three"><a class="th" href="images/stage1-textmode.png"><img src="images/stage1-textmode.png" alt="Blue text-mode setup">It reads your disc</a><a class="th" href="images/stage2-gui-setup.png"><img src="images/stage2-gui-setup.png" alt="Graphical setup with Wi-Fi list">It gets you online</a><a class="th" href="images/stage3-oobe-account.png"><img src="images/stage3-oobe-account.png" alt="Account page with pictures">It gets your name right</a></div>
+<p class="tip" style="margin-top:12px"><b>Important:</b> It can run from the card. If you choose internal storage instead, back up the original system first with option 3.</p>
+<a class="btn" href="https://github.com/PastorCatto/rgds-winxp-builder/releases">Download</a><a class="btn o" href="https://github.com/PastorCatto/rgds-winxp-builder">Get the source</a>
+<p class="up"><a href="#page">Back to top</a></p></section>
+</main>
+</div>
+
+<footer id="foot"><div class="bdg"><span style="background:#0a3aa0">BEST VIEWED ON 2 SCREENS</span><span style="background:#c4410c">x86 + x64 ON ARM</span><span style="background:#2f7410">OPEN SOURCE</span><span style="background:#5330a5">640 x 480 TWICE</span></div>
+<p>A fan project, not affiliated with or endorsed by Microsoft or Anbernic. Windows is a trademark of Microsoft. The download contains no Microsoft files; screenshots show it after setup with the owner's own copy of Windows XP.</p></footer>
+</div>
+<script>
+{
+const shots=[["start","The Start menu","Your name, your picture, your programs. Just tap Start."],["computer","Two screens at once","Pinball upstairs, My Computer downstairs. Drag a window from one to the other."],["installers","Installing programs","Two ordinary PC installers, one on each screen."],["apps","Running programs","Notepad++ is a 64-bit PC program. PuTTY, below it, is a 32-bit one."],["update","Windows Update","It's back. Ours fetches updates for the Linux system underneath, and you pick them one by one."],["tuner","Performance Tuner","Dials, meters and a Maximum button. You know you want to."]];
+const pic=document.getElementById("pic"),cap=document.getElementById("cap"),pick=document.getElementById("pick");
+shots.forEach(([f,t,c],i)=>{const b=document.createElement("button");b.type="button";b.textContent=t;b.setAttribute("aria-pressed",i===0);b.onclick=()=>{pic.src="images/site/"+f+".webp";pic.alt=t+" on the RG DS";cap.textContent=c;for(const x of pick.children)x.setAttribute("aria-pressed",x===b)};pick.append(b)});
+}
+</script>
+</body>
+</html>
