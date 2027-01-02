@@ -30,7 +30,7 @@ if [ -z "$OUT_NAME" ]; then
     if [ "$OS_MODE" = "win7" ]; then
         OUT_NAME="rgds-win7-byo-iso"
     else
-        OUT_NAME="RGDS-WinXP-BYO-ISO-v1.1"
+        OUT_NAME="RGDS-WinXP-BYO-ISO-v1.3"
     fi
 fi
 

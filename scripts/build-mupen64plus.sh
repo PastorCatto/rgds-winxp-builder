@@ -34,8 +34,12 @@ src="$work/src/source"
 api="$src/mupen64plus-core/src/api"
 for part in core ui-console audio-sdl input-sdl rsp-hle video-rice video-glide64mk2; do
     echo "=== $part"
+    flags=()
+    # At its own -O3 -flto, Glide64mk2 silently draws no 2D rectangles here:
+    # no text, hearts or title logos (GCC 14, arm64)
+    [ "$part" != video-glide64mk2 ] || flags=(OPTFLAGS=-O2)
     make -C "$src/mupen64plus-$part/projects/unix" -j"$(nproc)" all install \
-        APIDIR="$api" USE_GLES=1 VULKAN=0 PIE=1 PREFIX="$PREFIX" DESTDIR="$dest" LDCONFIG=true \
+        APIDIR="$api" USE_GLES=1 VULKAN=0 PIE=1 PREFIX="$PREFIX" DESTDIR="$dest" LDCONFIG=true "${flags[@]}" \
         > "$work/$part.log" 2>&1 || { tail -40 "$work/$part.log"; exit 1; }
 done
 

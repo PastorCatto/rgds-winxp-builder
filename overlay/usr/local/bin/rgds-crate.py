@@ -19,6 +19,7 @@ import socket
 import subprocess
 import sys
 import time
+import zipfile
 import zlib
 
 import rgds_handheld as hw
@@ -48,9 +49,9 @@ LAYOUTS = {"controls": "Game on top, controls below",
 
 # key: name, ROMs folder, extensions, emulators in order of preference, layouts
 PLATFORMS = {
-    "nds": ("Nintendo DS", "NDS", (".nds",),
+    "nds": ("Nintendo DS", "NDS", (".nds", ".zip"),
             ("dsperate", "drastic", "ra:melondsds", "ra:desmume"), DUAL),
-    "n64": ("Nintendo 64", "N64", (".z64", ".n64", ".v64"), ("mupen64plus",), ONE_SCREEN),
+    "n64": ("Nintendo 64", "N64", (".z64", ".n64", ".v64", ".zip"), ("mupen64plus",), ONE_SCREEN),
     "gba": ("Game Boy Advance", "GBA", (".gba", ".zip"), ("ra:mgba",), ONE_SCREEN),
     "gbc": ("Game Boy Color", "GBC", (".gbc", ".zip"), ("ra:gambatte",), ONE_SCREEN),
     "gb": ("Game Boy", "GB", (".gb", ".zip"), ("ra:gambatte",), ONE_SCREEN),
@@ -130,6 +131,32 @@ def scan():
     return sorted(games, key=lambda g: g.title.lower())
 
 
+def unpack(game):
+    """Unpack a zipped game for an emulator that cannot read one. Returns the copy's path."""
+    extensions = [e for e in PLATFORMS[game.platform][2] if e != ".zip"]
+    with zipfile.ZipFile(game.path) as archive:
+        roms = [i for i in archive.infolist() if not i.is_dir()
+                and not os.path.basename(i.filename).startswith(".")
+                and os.path.splitext(i.filename)[1].lower() in extensions]
+        if not roms:
+            raise ValueError(f"no {PLATFORMS[game.platform][0]} game inside it")
+        rom = max(roms, key=lambda i: i.file_size)
+        if rom.file_size > 128 << 20:               # the largest N64 cartridge is 64 MB
+            raise ValueError("the game inside it is too large")
+        os.makedirs(CACHE, exist_ok=True)
+        path = os.path.join(CACHE, "unpacked-rom")
+        with archive.open(rom) as source, open(path, "wb") as copy:
+            shutil.copyfileobj(source, copy, 1 << 20)
+    return path
+
+
+def remove_unpacked():
+    try:
+        os.remove(os.path.join(CACHE, "unpacked-rom"))
+    except OSError:
+        pass
+
+
 class Settings:
     def __init__(self):
         self.data = load_json(CONFIG)
@@ -162,7 +189,7 @@ class Settings:
 class Running:
     """A started emulator, and the ways to ask it to do things."""
 
-    def __init__(self, emulator, game, layout):
+    def __init__(self, emulator, rom, layout):
         self.emulator = emulator
         os.makedirs(CACHE, exist_ok=True)
         self.log = os.path.join(CACHE, "last-game.log")
@@ -189,7 +216,7 @@ class Running:
                        "--configdir", config, "--sshotdir", shots,
                        "--gfx", video, "--windowed", "--resolution", "640x480",
                        # Glide64mk2's off-screen effects come out flipped on this GPU
-                       "--set", "Video-Glide64mk2[fb_hires]=0", game.path]
+                       "--set", "Video-Glide64mk2[fb_hires]=0", rom]
             # A window the size of the top screen, placed there without a frame.
             # It has no keyboard focus: the pad is read regardless, and the
             # controls below talk to it over stdin.
@@ -201,7 +228,7 @@ class Running:
                 os.makedirs(os.path.dirname(DSPERATE_INI), exist_ok=True)
                 with open(DSPERATE_INI, "w") as f:
                     f.write(DSPERATE_DEFAULTS)
-            command = [DSPERATE, game.path, "--config", DSPERATE_INI, "--dual-window"]
+            command = [DSPERATE, rom, "--config", DSPERATE_INI, "--dual-window"]
             # One unframed window per screen, sized below.  SDL numbers the
             # bottom (primary) screen first, and drops the pad of an unfocused
             # window unless told not to.
@@ -214,12 +241,12 @@ class Running:
                 hw.write(hw.CPUFREQ + "/scaling_governor", "schedutil")     # put back by play()
         elif emulator == "drastic":
             binary = next(p for p in DRASTIC if os.access(p, os.X_OK))
-            command, cwd = [binary, game.path], os.path.dirname(binary)
+            command, cwd = [binary, rom], os.path.dirname(binary)
             env.update(SDL_VIDEODRIVER="x11", SDL_VIDEO_WINDOW_POS="0,0",
                        SDL_X11_FORCE_OVERRIDE_REDIRECT="1")      # as above; untried
         else:
             command = ["retroarch", "-L", find_core(emulator[3:]),
-                       "--appendconfig", self.retroarch_config(layout), game.path]
+                       "--appendconfig", self.retroarch_config(layout), rom]
             # As a native Wayland window it would get XP's frame and stay where
             # the shell puts it; as an X11 one it can be taken over, below.
             env["WAYLAND_DISPLAY"] = "none"
@@ -445,14 +472,24 @@ def play(game, settings):
     if not emulator:
         return f"No emulator installed for {PLATFORMS[game.platform][0]}."
     layout = settings.layout(game)
+    rom = game.path
+    # The others open a zip themselves. Mupen64Plus names its saves after the
+    # cartridge, not the file, so they survive the copy being deleted.
+    if emulator == "mupen64plus" and rom.lower().endswith(".zip"):
+        try:
+            rom = unpack(game)
+        except (OSError, ValueError, RuntimeError, EOFError, zipfile.BadZipFile, zlib.error) as error:
+            remove_unpacked()
+            return f"Could not unzip {os.path.basename(game.path)}: {error}"
     # exactly as the Tuner or the Console left them, whatever the game changes
     speed = [(path, hw.read(path)) for path in (hw.CPUFREQ + "/scaling_max_freq",
                                                 hw.CPUFREQ + "/scaling_governor")]
     started = time.monotonic()
     pygame.display.quit()
     try:
-        running = Running(emulator, game, layout)
+        running = Running(emulator, rom, layout)
     except (OSError, StopIteration) as error:
+        remove_unpacked()
         return f"{NAMES[emulator]} could not start: {error}"
     try:
         if layout == "controls":
@@ -463,6 +500,7 @@ def play(game, settings):
             running.process.wait()
     finally:
         running.stop()
+        remove_unpacked()
         hw.screen_power("bottom", True)
         for path, value in speed:
             hw.write(path, value)
