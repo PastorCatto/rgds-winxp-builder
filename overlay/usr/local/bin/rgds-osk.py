@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """
-RG DS Touch Keyboard & Optional Trackpad (640x480, bottom or top screen).
+RG DS Touch Keyboard: the setup wizard's XP keyboard, on the lower half of the
+bottom screen (works in the LightDM greeter and in the Windows XP session).
 
-- Pure X11 + XTest via ctypes (zero GTK/Qt bloat, ~10 MB RAM, works both in
-  LightDM greeter and inside the live Windows XP X11 session).
-- Override-redirect window: NEVER steals keyboard focus from the XP Welcome
-  screen password box, Chromium/YouTube, Firefox, Terminal, or Wine XP apps!
-- Session mode defaults to a spacious full-screen touch keyboard on the bottom
-  screen, with 1-tap titlebar buttons to flip Top/Bottom, toggle an integrated
-  Trackpad + Click strip, or Hide.
-- Supports --toggle (single-instance show/hide), --greeter, --top, --pad.
+- Keys are typed on a kernel virtual keyboard (uinput), so they reach whatever
+  has the focus: Wine and other X11 windows, and native Wayland ones such as
+  Chromium, which XTest cannot reach. XTest is the fallback.
+- The window is override-redirect and of type "utility", so that tapping it
+  leaves the keyboard focus where it is.
+- --toggle (single instance show/hide), --greeter, --top (top screen), and
+  --pad for the older full-screen keyboard with a trackpad strip.
 """
 import ctypes
 import ctypes.util
@@ -254,6 +254,7 @@ def load_libs():
     x11.XConnectionNumber.restype = ctypes.c_int
     x11.XPending.argtypes = [ctypes.c_void_p]
     x11.XPending.restype = ctypes.c_int
+    x11.XRestackWindows.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong), ctypes.c_int]
     x11.XRaiseWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
     x11.XFlush.argtypes = [ctypes.c_void_p]
     x11.XStringToKeysym.argtypes = [ctypes.c_char_p]
@@ -481,6 +482,289 @@ def run_win7_aero_osk(x11, xtst, d, scr, root, scr_w, scr_h, greeter_mode, start
                 redraw()
 
 
+# --- typing ------------------------------------------------------------------
+
+# X keysym name -> evdev key name; US positions, as the key legends are.
+KEYCODES = {c: "KEY_" + c.upper() for c in "abcdefghijklmnopqrstuvwxyz0123456789"}
+KEYCODES.update({"F%d" % n: "KEY_F%d" % n for n in range(1, 13)})
+KEYCODES.update({
+    "grave": "KEY_GRAVE", "minus": "KEY_MINUS", "equal": "KEY_EQUAL",
+    "bracketleft": "KEY_LEFTBRACE", "bracketright": "KEY_RIGHTBRACE", "backslash": "KEY_BACKSLASH",
+    "semicolon": "KEY_SEMICOLON", "apostrophe": "KEY_APOSTROPHE", "comma": "KEY_COMMA",
+    "period": "KEY_DOT", "slash": "KEY_SLASH", "space": "KEY_SPACE", "Tab": "KEY_TAB",
+    "BackSpace": "KEY_BACKSPACE", "Return": "KEY_ENTER", "Escape": "KEY_ESC", "Delete": "KEY_DELETE",
+    "Home": "KEY_HOME", "End": "KEY_END", "Prior": "KEY_PAGEUP", "Next": "KEY_PAGEDOWN",
+    "Up": "KEY_UP", "Down": "KEY_DOWN", "Left": "KEY_LEFT", "Right": "KEY_RIGHT",
+    "Shift_L": "KEY_LEFTSHIFT", "Control_L": "KEY_LEFTCTRL", "Alt_L": "KEY_LEFTALT",
+    "Super_L": "KEY_LEFTMETA", "Caps_Lock": "KEY_CAPSLOCK",
+})
+
+
+class Typist:
+    """Types keysym names, with modifiers, on a uinput keyboard or through XTest."""
+
+    def __init__(self, x11, xtst, d):
+        self.x11, self.xtst, self.d = x11, xtst, d
+        self.ui = None
+        try:
+            from evdev import UInput, ecodes
+            self.ecodes = ecodes
+            keys = sorted({ecodes.ecodes[name] for name in KEYCODES.values()})
+            self.ui = UInput({ecodes.EV_KEY: keys}, name="rgds-osk")
+        except Exception as error:
+            print("rgds-osk: no uinput, typing reaches X11 windows only:", error, file=sys.stderr)
+
+    def _event(self, keysym, down):
+        if self.ui:
+            self.ui.write(self.ecodes.EV_KEY, self.ecodes.ecodes[KEYCODES[keysym]], down)
+            self.ui.syn()
+            return
+        ks = self.x11.XStringToKeysym(keysym.encode("ascii"))
+        kc = self.x11.XKeysymToKeycode(self.d, ks) if ks else 0
+        if kc:
+            self.xtst.XTestFakeKeyEvent(self.d, kc, down, 0)
+            self.x11.XFlush(self.d)
+
+    def tap(self, keysym, mods=()):
+        if keysym not in KEYCODES:
+            return
+        for m in mods:
+            self._event(m, 1)
+        self._event(keysym, 1)
+        self._event(keysym, 0)
+        for m in reversed(mods):
+            self._event(m, 0)
+
+
+# --- the XP keyboard -----------------------------------------------------------
+
+XP_H = 240  # half of a screen
+XP_ASSETS = "/var/lib/rgds-setup/xp-assets"
+
+SHIFTED = dict(zip('!@#$%^&*()_+?:"<>{}|~', (
+    "1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "minus", "equal", "slash", "semicolon",
+    "apostrophe", "comma", "period", "bracketleft", "bracketright", "backslash", "grave")))
+PLAIN = {"-": "minus", "=": "equal", "/": "slash", ";": "semicolon", "'": "apostrophe", ",": "comma",
+         ".": "period", "[": "bracketleft", "]": "bracketright", "\\": "backslash", "`": "grave"}
+NAMED = {"Bksp": "BackSpace", "Enter": "Return", "Space": "space", "Tab": "Tab", "Esc": "Escape",
+         "Del": "Delete", "Home": "Home", "End": "End", "PgUp": "Prior", "PgDn": "Next",
+         "Win": "Super_L", "<-": "Left", "->": "Right", "Up": "Up", "Dn": "Down"}
+NAMED.update({"F%d" % n: "F%d" % n for n in range(1, 13)})
+
+
+def load_ui_common():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("rgds_ui_common", "/usr/local/sbin/rgds-ui-common.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def xp_keyboard(ui, greeter_mode):
+    """The wizard's TouchKeyboard with the keys a desktop needs."""
+    window_keys = [] if greeter_mode else [("Move", 1.3), ("Hide", 1.3)]
+    wide = 4.1 if window_keys else 6.7
+
+    def bottom(page_key, mod, left, right):
+        return [(page_key, 1.5), ("Tab", 1.2), (mod, 1.2), ("Space", wide), (left, 1), (right, 1)] + window_keys
+
+    def keys(text):
+        return [(c, 1) for c in text]
+
+    class Keyboard(ui.TouchKeyboard):
+        page = 0
+        ALPHA = ui.TouchKeyboard.ALPHA_ROWS[:3] + [bottom("123", "Ctrl", "<-", "->")]
+        SYMBOLS = ui.TouchKeyboard.SYM_ROWS[:2] + [
+            [("#+=", 1.5)] + keys("-_=+/?:.,'"),
+            bottom("ABC", "Alt", "Up", "Dn"),
+        ]
+        MORE = [
+            keys("`~[]{}\\|<>") + [("Bksp", 1.7)],
+            keys('";') + [(k, 1) for k in ("Esc", "Del", "Home", "End", "PgUp", "PgDn", "Win")] + [("Enter", 1.7)],
+            [("123", 1.5)] + [(k, 1) for k in ("F1", "F2", "F3", "F4", "F5", "F11", "F12")],
+            bottom("ABC", "Alt", "Up", "Dn"),
+        ]
+
+        def rows(self):
+            return (self.ALPHA, self.SYMBOLS, self.MORE)[self.page]
+
+        def hit(self, x, y):
+            for (x1, y1, x2, y2), label in self._rects:
+                if x1 <= x <= x2 and y1 <= y <= y2:
+                    return label
+            return None
+
+    return Keyboard
+
+
+def set_utility_window(x11, d, win):
+    """Tell the compositor that this window never wants the keyboard."""
+    x11.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+    x11.XInternAtom.restype = ctypes.c_ulong
+    x11.XChangeProperty.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong,
+                                    ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_int]
+
+    def put(prop, kind, values):
+        data = (ctypes.c_ulong * len(values))(*values)
+        x11.XChangeProperty(d, win, prop, kind, 32, 0, data, len(values))
+
+    def atom(name):
+        return x11.XInternAtom(d, name, 0)
+
+    put(atom(b"_NET_WM_WINDOW_TYPE"), 4, [atom(b"_NET_WM_WINDOW_TYPE_UTILITY")])  # 4: XA_ATOM
+    put(35, 35, [1, 0, 0, 0, 0, 0, 0, 0, 0])  # WM_HINTS: input = False
+
+
+def login_backdrop(x11, d, scr, root, y, height):
+    """XP's own wallpaper over the part of the login's bottom screen above the keyboard.
+
+    As the window's background the X server repaints it by itself. Returns the
+    window, or None (the screen stays black there) without the picture.
+    """
+    import glob
+    from PIL import Image
+
+    try:
+        # where the shell's setup unpacks it from the owner's disc
+        with Image.open(glob.glob("/home/*/win4wine/.local/assets/web/wallpaper/bliss.jpg")[0],
+                        formats=("JPEG",)) as f:
+            img = f.convert("RGB").resize((640, 480), Image.LANCZOS)
+    except (IndexError, OSError, ValueError):
+        return None
+    top = (480 - height) * 3 // 4       # sky and hill both
+    data = img.crop((0, top, 640, top + height)).convert("RGBA").tobytes("raw", "BGRA")
+    depth, visual = x11.XDefaultDepth(d, scr), x11.XDefaultVisual(d, scr)
+    attrs = XSetWindowAttributes()
+    attrs.override_redirect = 1
+    win = x11.XCreateWindow(d, root, 0, y, 640, height, 0, depth, 1, visual,
+                            CWOverrideRedirect, ctypes.byref(attrs))
+    buf = ctypes.create_string_buffer(data, len(data))
+    ximg = x11.XCreateImage(d, visual, depth, 2, 0, ctypes.c_void_p(ctypes.addressof(buf)),
+                            640, height, 32, 0)
+    if not ximg:
+        return None
+    pixmap = x11.XCreatePixmap(d, win, 640, height, depth)
+    x11.XPutImage(d, pixmap, x11.XCreateGC(d, pixmap, 0, None), ximg, 0, 0, 0, 0, 640, height)
+    x11.XFree(ximg)
+    x11.XSetWindowBackgroundPixmap(d, win, pixmap)
+    x11.XStoreName(d, win, b"rgds-osk-backdrop")
+    x11.XMapRaised(d, win)
+    return win
+
+
+def run_xp_osk(x11, xtst, d, scr, root, scr_w, scr_h, greeter_mode, start_top):
+    import select
+    from PIL import Image, ImageDraw
+
+    ui = load_ui_common()
+    kb = xp_keyboard(ui, greeter_mode)(
+        y_top=0, y_bot=XP_H,
+        font_key=ui.load_xp_font(XP_ASSETS, "tahomabd.ttf", 14),
+        font_mod=ui.load_xp_font(XP_ASSETS, "tahomabd.ttf", 12))
+    typist = Typist(x11, xtst, d)
+    stacked = scr_h >= 640
+    low = scr_h - XP_H
+    high = (scr_h // 2 - XP_H) if stacked else 0  # the lower half of the top screen
+    on_top = start_top and not greeter_mode
+
+    attrs = XSetWindowAttributes()
+    attrs.override_redirect = 1
+    attrs.background_pixel = COL_BG
+    attrs.event_mask = ExposureMask | ButtonPressMask | ButtonReleaseMask
+    depth = x11.XDefaultDepth(d, scr)
+    visual = x11.XDefaultVisual(d, scr)
+    win = x11.XCreateWindow(
+        d, root, 0, high if on_top else low, 640, XP_H, 0, depth, 1, visual,
+        CWOverrideRedirect | CWBackPixel | CWEventMask, ctypes.byref(attrs))
+    x11.XStoreName(d, win, b"rgds-osk")
+    set_utility_window(x11, d, win)
+    gc = x11.XCreateGC(d, win, 0, None)
+
+    ctrl = alt = False
+    pressed = None
+
+    def redraw():
+        kb.held = {name for name, on in (("Ctrl", ctrl), ("Alt", alt)) if on}
+        if pressed:
+            kb.held.add(pressed)
+        img = Image.new("RGB", (640, XP_H))
+        kb.draw(ImageDraw.Draw(img))
+        data = img.convert("RGBA").tobytes("raw", "BGRA")
+        buf = ctypes.create_string_buffer(data, len(data))
+        ximg = x11.XCreateImage(d, visual, depth, 2, 0, ctypes.c_void_p(ctypes.addressof(buf)), 640, XP_H, 32, 0)
+        if ximg:
+            x11.XPutImage(d, win, gc, ximg, 0, 0, 0, 0, 640, XP_H)
+            x11.XFree(ximg)
+        x11.XFlush(d)
+
+    def press(label):
+        nonlocal ctrl, alt, on_top
+        if label == "Hide":
+            try:
+                os.unlink(pid_file_path())
+            except OSError:
+                pass
+            sys.exit(0)
+        if label == "Move":
+            on_top = not on_top
+            x11.XMoveWindow(d, win, 0, high if on_top else low)
+            x11.XMapRaised(d, win)
+        elif label in ("123", "ABC", "#+="):
+            kb.page = {"123": 1, "ABC": 0, "#+=": 2}[label]
+            kb.shift = False
+        elif label == "Shift":
+            kb.shift = not kb.shift
+        elif label == "Ctrl":
+            ctrl = not ctrl
+        elif label == "Alt":
+            alt = not alt
+        else:
+            mods = [m for m, on in (("Control_L", ctrl), ("Alt_L", alt)) if on]
+            if label in SHIFTED:
+                keysym, shift = SHIFTED[label], True
+            elif label in PLAIN:
+                keysym, shift = PLAIN[label], False
+            elif label in NAMED:
+                keysym, shift = NAMED[label], kb.shift
+            else:  # a letter or a digit
+                keysym, shift = label.lower(), label.isupper()
+            typist.tap(keysym, (["Shift_L"] if shift else []) + mods)
+            kb.shift = ctrl = alt = False
+
+    backdrop = None
+    if greeter_mode and stacked:
+        backdrop = login_backdrop(x11, d, scr, root, scr_h // 2, low - scr_h // 2)
+    order = (ctypes.c_ulong * 2)(win, backdrop or 0)
+    x11.XMapRaised(d, win)
+    redraw()
+    xfd = x11.XConnectionNumber(d)
+    last_raise = time.monotonic()
+    ev = XEvent()
+    while True:
+        if greeter_mode and x11.XPending(d) == 0:
+            ready, _, _ = select.select([xfd], [], [], 0.5)
+            if time.monotonic() - last_raise >= 0.5:
+                x11.XMapRaised(d, win)
+                if backdrop:
+                    x11.XRestackWindows(d, order, 2)    # right behind the keyboard
+                x11.XFlush(d)
+                last_raise = time.monotonic()
+            if not ready:
+                continue
+        x11.XNextEvent(d, ctypes.byref(ev))
+        if ev.type == Expose:
+            redraw()
+        elif ev.type == ButtonPress and ev.xbutton.button == 1:
+            label = kb.hit(ev.xbutton.x, ev.xbutton.y)
+            if label:
+                pressed = label
+                press(label)
+                redraw()
+        elif ev.type == ButtonRelease and ev.xbutton.button == 1 and pressed:
+            pressed = None
+            redraw()
+
+
 def main():
     args = set(sys.argv[1:])
     greeter_mode = "--greeter" in args
@@ -497,16 +781,9 @@ def main():
         with open(pf, "w") as f:
             f.write(f"{os.getpid()}\n")
 
-        def _cleanup(signum, frame):
-            try:
-                if os.path.exists(pf) and open(pf).read().strip() == str(os.getpid()):
-                    os.unlink(pf)
-            except Exception:
-                pass
-            sys.exit(0)
-
-        signal.signal(signal.SIGTERM, _cleanup)
-        signal.signal(signal.SIGINT, _cleanup)
+        # SIGTERM keeps its default: a Python handler would wait in XNextEvent
+        # until the next tap, and a second --toggle would not close this one.
+        signal.signal(signal.SIGINT, signal.SIG_DFL)
 
     x11, xtst = load_libs()
     d = None
@@ -530,6 +807,11 @@ def main():
         except Exception:
             pass
 
+    if not show_trackpad:
+        run_xp_osk(x11, xtst, d, scr, root, scr_w, scr_h, greeter_mode, start_top)
+        return
+
+    typist = Typist(x11, xtst, d)
     win_w = scr_w if scr_w >= 320 else WIN_W
     win_h = (scr_h // 2) if scr_h >= 640 else (scr_h if scr_h >= 240 else WIN_H)
     on_top = start_top and not greeter_mode
@@ -694,31 +976,9 @@ def main():
         x11.XClearWindow(d, win)
         x11.XFlush(d)
 
-    def keycode(ksym_name):
-        ks = x11.XStringToKeysym(ksym_name.encode("ascii"))
-        return x11.XKeysymToKeycode(d, ks) if ks else 0
-
     def send_key(ksym_name):
         nonlocal shift_on, ctrl_on, alt_on
-        kc = keycode(ksym_name)
-        if not kc:
-            return
-        mods = []
-        if shift_on:
-            mods.append(keycode("Shift_L"))
-        if ctrl_on:
-            mods.append(keycode("Control_L"))
-        if alt_on:
-            mods.append(keycode("Alt_L"))
-        for m in mods:
-            if m:
-                xtst.XTestFakeKeyEvent(d, m, 1, 0)
-        xtst.XTestFakeKeyEvent(d, kc, 1, 0)
-        xtst.XTestFakeKeyEvent(d, kc, 0, 0)
-        for m in reversed(mods):
-            if m:
-                xtst.XTestFakeKeyEvent(d, m, 0, 0)
-        x11.XFlush(d)
+        typist.tap(ksym_name, [m for m, on in (("Shift_L", shift_on), ("Control_L", ctrl_on), ("Alt_L", alt_on)) if on])
         # Auto-release one-shot Shift/Ctrl/Alt
         shift_on = False
         ctrl_on = False

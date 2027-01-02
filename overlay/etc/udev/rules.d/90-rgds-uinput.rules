@@ -1,0 +1,3 @@
+# The touch keyboard (rgds-osk.py) types on a virtual keyboard of its own, which
+# reaches native Wayland windows as well as X11 ones.
+KERNEL=="uinput", SUBSYSTEM=="misc", GROUP="input", MODE="0660", OPTIONS+="static_node=uinput"

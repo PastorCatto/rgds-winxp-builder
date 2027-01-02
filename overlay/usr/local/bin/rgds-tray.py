@@ -416,10 +416,11 @@ class X11Controller:
     def _init_hotkeys(self):
         self.x11.XSelectInput(self.dpy, self.root, PropertyChangeMask | KeyPressMask)
         hotkeys = {
-            "F13": "snap_top",      # L1
-            "F14": "snap_bottom",   # R1
-            "F15": "toggle_osk",    # L2
-            "F16": "snap_both",     # R2
+            # F13 to F16 have these names in the usual X keyboard map
+            "XF86Tools": "snap_top",      # L1
+            "XF86Launch5": "snap_bottom",  # R1
+            "XF86Launch6": "toggle_osk",   # L2
+            "XF86Launch7": "snap_both",    # R2
         }
         mod_masks = (0, 2, 16, 18)  # None, CapsLock, NumLock, Both
         for ksym_name, action in hotkeys.items():

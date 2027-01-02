@@ -382,14 +382,18 @@ class TouchKeyboard:
         self.y_bot = y_bot
         self.shift = False
         self.sym = False
+        self.held = set()  # keys drawn as held down
         self.font_key = font_key or ImageFont.load_default()
         self.font_mod = font_mod or self.font_key
         self._rects = []
 
+    def rows(self):
+        return self.SYM_ROWS if self.sym else self.ALPHA_ROWS
+
     def draw(self, draw):
         draw.rectangle((0, self.y_top, 640, self.y_bot), fill=(236, 233, 216))
         draw.line([(0, self.y_top), (640, self.y_top)], fill=(127, 157, 185), width=2)
-        rows = self.SYM_ROWS if self.sym else self.ALPHA_ROWS
+        rows = self.rows()
         gap = 5
         mx = 8
         row_h = (self.y_bot - self.y_top - 12 - gap * (len(rows) - 1)) // len(rows)
@@ -404,7 +408,7 @@ class TouchKeyboard:
                 rect = (int(cx), ky, int(cx + kw), ky + row_h)
                 disp = lbl.upper() if (self.shift and len(lbl) == 1 and lbl.isalpha()) else lbl
                 is_mod = len(lbl) > 1 and lbl != "Space"
-                active = (lbl == "Shift" and self.shift)
+                active = (lbl == "Shift" and self.shift) or disp in self.held
                 fill = (49, 106, 197) if active else ((223, 220, 208) if is_mod else (246, 245, 240))
                 fg = (255, 255, 255) if active else (17, 17, 17)
                 x1, y1, x2, y2 = rect
