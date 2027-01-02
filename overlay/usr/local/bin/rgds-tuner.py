@@ -86,6 +86,8 @@ def apply(state):
         ok &= hw.write(base + "min" + suffix, floor)
         ok &= hw.write(base + "max" + suffix, state[high])
         ok &= hw.write(base + "min" + suffix, min(state[low], state[high]))
+    # the GPU powers off when it has nothing to draw, and a lowest speed only holds while it is on
+    ok &= hw.write(GPU + "/device/power/control", "on" if state["gpu_min"] > GPU_STEPS[0] else "auto")
     ok &= hw.write(hw.CPUFREQ + "/scaling_governor", state["governor"])
     return bool(ok)
 
@@ -237,9 +239,9 @@ class Tuner:
         ui.group((320, 204, 304, 176), "Graphics")
         self.step_slider(332, 232, 280, "Lowest", GPU_STEPS, state["gpu_min"], "gpu_min", 1000000)
         self.step_slider(332, 270, 280, "Highest", GPU_STEPS, state["gpu_max"], "gpu_max", 1000000)
-        for i, line in enumerate(("The chip's own clock steps only.",
-                                  "It still slows itself down if it",
-                                  "gets too hot.")):
+        for i, line in enumerate(("It speeds up when it has work to do.",
+                                  "Raising Lowest keeps it awake, which",
+                                  "uses more battery. Heat slows it.")):
             ui.text(332, 306 + i * 18, line, hw.MUTED, 12)
 
         box = pygame.Rect(10, 392, 16, 16)

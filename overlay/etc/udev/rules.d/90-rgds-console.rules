@@ -1,4 +1,5 @@
 # Let the desktop user (group video) set screen brightness and turn a screen off
 SUBSYSTEM=="backlight", ACTION=="add|change", RUN+="/bin/chgrp video /sys%p/brightness /sys%p/bl_power", RUN+="/bin/chmod g+w /sys%p/brightness /sys%p/bl_power"
-# ...and the graphics clock limits (the device appears when its driver loads)
-SUBSYSTEM=="devfreq", KERNEL=="*.gpu", ACTION=="add|change", RUN+="/bin/chgrp video /sys%p/min_freq /sys%p/max_freq", RUN+="/bin/chmod g+w /sys%p/min_freq /sys%p/max_freq"
+# ...and the graphics clock limits and whether the GPU may power off (the device
+# appears when its driver loads)
+SUBSYSTEM=="devfreq", KERNEL=="*.gpu", ACTION=="add|change", RUN+="/bin/chgrp video /sys%p/min_freq /sys%p/max_freq /sys%p/device/power/control", RUN+="/bin/chmod g+w /sys%p/min_freq /sys%p/max_freq /sys%p/device/power/control"
