@@ -199,6 +199,9 @@ mkdir -p "$MNT/var/lib/rgds-setup"
 echo "stage1" > "$MNT/var/lib/rgds-setup/state"
 echo "$OS_MODE" > "$MNT/var/lib/rgds-setup/os"
 rm -f "$MNT/root/.not_logged_in_yet"
+# Armbian's stock root password is public, SSH lets root in, and the wizard that
+# makes the owner change it was just turned off: lock it (sudo still works)
+sed -i 's|^root:[^:]*:|root:!:|' "$MNT/etc/shadow"
 
 # Configure silent boot kernel arguments for Plymouth (Boot 1 NTLDR -> Boot 2+ XP Pro) + cma=64M
 # CRITICAL: bootlogo=true & verbosity=0 stop Armbian boot.cmd from injecting splash=verbose!
@@ -461,6 +464,7 @@ if ls "$MNT/home/" 2>/dev/null | grep -q . || [ -f "$MNT/etc/netplan/armbian.yam
     echo "AUDIT FAIL: Personal user data or Wi-Fi credentials found inside image!" >&2
     BAD=1
 fi
+grep -q '^root:!:' "$MNT/etc/shadow" || { echo "AUDIT FAIL: root has a password" >&2; BAD=1; }
 # 4. Verify Stage 1 state & Plymouth NTLDR theme are installed
 [ "$(cat "$MNT/var/lib/rgds-setup/state" 2>/dev/null)" = "stage1" ] || { echo "AUDIT FAIL: state != stage1" >&2; BAD=1; }
 [ -f "$MNT/usr/share/plymouth/themes/rgds-ntldr/rgds-ntldr.plymouth" ] || { echo "AUDIT FAIL: rgds-ntldr missing" >&2; BAD=1; }
