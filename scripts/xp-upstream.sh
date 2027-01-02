@@ -6,3 +6,12 @@
 XP_BASE=4046453fd91869053a9402550abe3b5566bfcfcd
 XP_LABEL=master-${XP_BASE:0:7}
 XP_PATCHES="$REPO_DIR/patches/$XP_LABEL"
+
+# Mupen64Plus, built on a device by scripts/build-mupen64plus.sh.  The stamp is
+# what a current build carries in its BUILD file.
+MUPEN_VERSION=2.6.0
+MUPEN_STAMP=$(cat "$REPO_DIR/scripts/build-mupen64plus.sh" \
+    "$REPO_DIR/patches/mupen64plus-$MUPEN_VERSION"/*.patch | sha256sum)
+
+# DSperate, likewise (scripts/build-dsperate.sh)
+DSPERATE_STAMP=$(sha256sum < "$REPO_DIR/scripts/build-dsperate.sh")

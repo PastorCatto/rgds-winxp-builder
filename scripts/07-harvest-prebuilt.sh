@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Collects what an XP image ships already compiled, from an RG DS (or any Debian
 # 13 ARM64 machine) where the win4wine of scripts/xp-upstream.sh with its patches
-# has been set up: .local/bridge and .local/labwc-install. Nothing compiled holds
-# Microsoft files.
+# has been set up: .local/bridge and .local/labwc-install, and Mupen64Plus and DSperate
+# from /opt/rgds (scripts/build-mupen64plus.sh and build-dsperate.sh, installed
+# there). Nothing compiled holds Microsoft files.
 #
 # The device's sources must match that commit plus the patches exactly, so that a
 # stale build is never shipped. After copying changed sources to the device,
@@ -11,7 +12,7 @@
 # Usage: scripts/07-harvest-prebuilt.sh user@host /path/to/win4wine/on/device
 set -euo pipefail
 
-[ $# = 2 ] || { sed -n '2,12p' "$0" >&2; exit 2; }
+[ $# = 2 ] || { sed -n '2,13p' "$0" >&2; exit 2; }
 HOST=$1 REMOTE=$2
 REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 PARENT_DIR="$(cd "$REPO_DIR/.." && pwd)"
@@ -47,8 +48,30 @@ tar -xf "$tmp/prebuilt.tar" -C "$OUT.new"
 cat "$XP_PATCHES"/*.patch | sha256sum > "$OUT.new/PATCHES"
 rm -rf "$OUT" && mv "$OUT.new" "$OUT"
 
+echo "=== Copying Mupen64Plus"
+MUPEN_OUT="$CACHE_ROOT/mupen64plus-$MUPEN_VERSION"
+if [ "$($SSH "$HOST" 'cat /opt/rgds/mupen64plus/BUILD')" != "$MUPEN_STAMP" ]; then
+    echo "Error: build Mupen64Plus on the device again with scripts/build-mupen64plus.sh" >&2
+    exit 1
+fi
+$SSH "$HOST" 'tar -C /opt/rgds/mupen64plus -cf - .' > "$tmp/mupen.tar"
+rm -rf "$MUPEN_OUT.new" && mkdir -p "$MUPEN_OUT.new"
+tar -xf "$tmp/mupen.tar" -C "$MUPEN_OUT.new"
+rm -rf "$MUPEN_OUT" && mv "$MUPEN_OUT.new" "$MUPEN_OUT"
+
+echo "=== Copying DSperate"
+DSPERATE_OUT="$CACHE_ROOT/dsperate"
+if [ "$($SSH "$HOST" 'cat /opt/rgds/dsperate/BUILD')" != "$DSPERATE_STAMP" ]; then
+    echo "Error: build DSperate on the device again with scripts/build-dsperate.sh" >&2
+    exit 1
+fi
+$SSH "$HOST" 'tar -C /opt/rgds/dsperate -cf - .' > "$tmp/dsperate.tar"
+rm -rf "$DSPERATE_OUT.new" && mkdir -p "$DSPERATE_OUT.new"
+tar -xf "$tmp/dsperate.tar" -C "$DSPERATE_OUT.new"
+rm -rf "$DSPERATE_OUT" && mv "$DSPERATE_OUT.new" "$DSPERATE_OUT"
+
 echo "=== Unpacking Wine"
 rm -rf "$WINE_OUT.new" && mkdir -p "$WINE_OUT.new"
 tar -xJf "$WINE_TAR" -C "$WINE_OUT.new" --strip-components=1
 rm -rf "$WINE_OUT" && mv "$WINE_OUT.new" "$WINE_OUT"
-du -sh "$OUT/bridge" "$OUT/labwc-install" "$WINE_OUT"
+du -sh "$OUT/bridge" "$OUT/labwc-install" "$MUPEN_OUT" "$DSPERATE_OUT" "$WINE_OUT"

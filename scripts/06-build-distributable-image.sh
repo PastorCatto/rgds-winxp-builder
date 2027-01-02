@@ -59,6 +59,8 @@ if [ "$OS_MODE" = "xp" ]; then
     BRIDGE_CACHE="$PREBUILT/bridge"
     LABWC_CACHE="$PREBUILT/labwc-install"
 fi
+MUPEN_CACHE="$CACHE_ROOT/mupen64plus-$MUPEN_VERSION"
+DSPERATE_CACHE="$CACHE_ROOT/dsperate"
 MELONDS_SO="$CACHE_ROOT/emulators/libretro/melondsds_libretro.so"
 RA_PACKS_DIR="$CACHE_ROOT/emulators/retroarch-packs"
 
@@ -76,6 +78,14 @@ if [ "$OS_MODE" = "xp" ]; then
     # Binaries built before a patch changed would silently lack the change
     if [ "$(cat "$PREBUILT/PATCHES")" != "$(cat "$XP_PATCHES"/*.patch | sha256sum)" ]; then
         echo "Error: $XP_PATCHES changed since $PREBUILT was made; run scripts/07-harvest-prebuilt.sh" >&2
+        exit 1
+    fi
+    if [ "$(cat "$MUPEN_CACHE/BUILD" 2>/dev/null)" != "$MUPEN_STAMP" ]; then
+        echo "Error: $MUPEN_CACHE is missing or older than the Mupen64Plus build script; run scripts/07-harvest-prebuilt.sh" >&2
+        exit 1
+    fi
+    if [ "$(cat "$DSPERATE_CACHE/BUILD" 2>/dev/null)" != "$DSPERATE_STAMP" ]; then
+        echo "Error: $DSPERATE_CACHE is missing or older than the DSperate build script; run scripts/07-harvest-prebuilt.sh" >&2
         exit 1
     fi
 fi
@@ -113,8 +123,23 @@ mount "${LOOP_DEV}p2" "$MNT"
 mount "${LOOP_DEV}p1" "$MNT/boot"
 
 # Copy clean repository overlay (Plymouth NTLDR, Stage 1/2/3 wizards, gamepad, LEDs, touch2mouse, OSK)
-rsync -a --chown=root:root "$REPO_DIR/overlay/" "$MNT/"
+rsync -a --chown=root:root --exclude=__pycache__ "$REPO_DIR/overlay/" "$MNT/"
 chmod +x "$MNT"/usr/local/bin/* "$MNT"/usr/local/sbin/* 2>/dev/null || true
+
+if [ "$OS_MODE" = "xp" ]; then
+    # Mupen64Plus for Crate, as built on a device (scripts/build-mupen64plus.sh)
+    mkdir -p "$MNT/opt/rgds/mupen64plus"
+    rsync -a --chown=root:root "$MUPEN_CACHE/" "$MNT/opt/rgds/mupen64plus/"
+    # and DSperate, the DS emulator (scripts/build-dsperate.sh)
+    mkdir -p "$MNT/opt/rgds/dsperate"
+    rsync -a --chown=root:root "$DSPERATE_CACHE/" "$MNT/opt/rgds/dsperate/"
+    # The desktop's right-click entries
+    if command -v i686-w64-mingw32-gcc >/dev/null; then
+        "$REPO_DIR/src/rgds-menu/build.sh" "$MNT/usr/local/share/rgds/rgds-menu.dll"
+    fi
+    [ -f "$MNT/usr/local/share/rgds/rgds-menu.dll" ] ||
+        { echo "Error: no rgds-menu.dll; install gcc-mingw-w64-i686" >&2; exit 1; }
+fi
 
 # Stage open-source Win4Wine + LGPL Wine + w4w + prebuilt open-source .local/bridge (ZERO Microsoft files!)
 STAGE="$MNT/opt/rgds-xp"
@@ -163,7 +188,7 @@ if [ -f "$MELONDS_SO" ]; then
     mkdir -p "$MNT/etc/skel/.config/retroarch/cores"
     install -m 755 "$MELONDS_SO" "$MNT/etc/skel/.config/retroarch/cores/melondsds_libretro.so"
 fi
-mkdir -p "$MNT/etc/skel/ROMs"/{NDS,GBA,GBC,GB,SNES,NES,Genesis}
+mkdir -p "$MNT/etc/skel/ROMs"/{NDS,N64,GBA,GBC,GB,SNES,NES,Genesis}
 if [ -d "$RA_PACKS_DIR" ]; then
     mkdir -p "$MNT/opt/rgds-xp/retroarch-packs"
     cp -f "$RA_PACKS_DIR"/*.zip "$MNT/opt/rgds-xp/retroarch-packs/" 2>/dev/null || true
@@ -226,8 +251,8 @@ apt-get install -y --no-install-recommends \
     libfreetype6 libfontconfig1 libgnutls30t64 libgl1 libegl1 libasound2t64 libpulse0 libdbus-1-3 libudev1 libcups2t64 libunwind8 \
     libgstreamer1.0-0 libgstreamer-plugins-base1.0-0 \
     gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-ugly gstreamer1.0-libav \
-    swayidle wlopm
-        libxcb1 libxcb-composite0 libxcb-damage0 libxcb-shape0 libxcb-xtest0 libxcb-randr0 \
+    swayidle wlopm \
+    libxcb1 libxcb-composite0 libxcb-damage0 libxcb-shape0 libxcb-xtest0 libxcb-randr0 \
     libxcb-present0 libxcb-render0 libxcb-xfixes0 libwayland-client0 libxkbcommon0 \
     libglib2.0-0 libgdk-pixbuf-2.0-0 libcairo2 libpango-1.0-0 libpangocairo-1.0-0 librsvg2-common \
     xfce4-terminal mousepad chromium \
@@ -253,11 +278,17 @@ if [ "$(cat /var/lib/rgds-setup/os)" = "xp" ]; then
         lightdm lightdm-gtk-greeter liblightdm-gobject-1-0 p7zip-full pipewire pipewire-pulse wireplumber
         xwayland wlr-randr libegl-mesa0 libgl1-mesa-dri libgbm1 libgles2 libinput10 libseat1 libdrm2
         libliftoff0 libdisplay-info2 libpixman-1-0 libpng16-16t64 librsvg2-2 libxml2 libatomic1 libwayland-server0
-        libxcb-dri3-0 libxcb-errors0 libxcb-ewmh2 libxcb-icccm4 libxcb-render-util0 libxcb-res0 libxcb-shm0 libxcb-xinput0"
+        libxcb-dri3-0 libxcb-errors0 libxcb-ewmh2 libxcb-icccm4 libxcb-render-util0 libxcb-res0 libxcb-shm0 libxcb-xinput0
+        python3-pygame xdotool libsdl2-2.0-0 libglu1-mesa libsamplerate0 libspeexdsp1 zlib1g"
     apt-get install -y --no-install-recommends $xp_packages
+    # Under either name: dpkg-query fails for the one that does not exist, which
+    # is no failure here
     for p in $xp_packages; do
-        dpkg-query -W -f="\${Status}\n" "$p" "${p}t64" 2>/dev/null | grep -q "install ok installed" ||
-            { echo "missing package: $p"; exit 1; }
+        found=$(dpkg-query -W -f="\${Status}\n" "$p" "${p}t64" 2>/dev/null || true)
+        case $found in
+            *"install ok installed"*) ;;
+            *) echo "missing package: $p"; exit 1 ;;
+        esac
     done
 fi
 
@@ -392,14 +423,24 @@ apt-get clean
 rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/* /var/log/*.log /var/log/apt/*
 rm -f /etc/ssh/ssh_host_* /root/.bash_history /root/.ssh/authorized_keys
 truncate -s 0 /etc/machine-id
+# Last: the audit below refuses an image whose setup stopped before this line
+touch /var/lib/rgds-setup/chroot-complete
 '
 
 echo "=== [5/7] Running strict legal & privacy audit on built image ==="
 LOOP_DEV="$(losetup --find --show --partscan "$IMG")"
 mount "${LOOP_DEV}p2" "$MNT"
 mount "${LOOP_DEV}p1" "$MNT/boot"
+trap cleanup EXIT
 
 BAD=0
+# 0. The setup inside the image ran to its end. Do not trust the exit status alone:
+#    a build once carried on after it had stopped halfway.
+if [ -f "$MNT/var/lib/rgds-setup/chroot-complete" ]; then
+    rm -f "$MNT/var/lib/rgds-setup/chroot-complete"
+else
+    echo "AUDIT FAIL: the setup inside the image stopped early; see the messages under [4/7]" >&2; BAD=1
+fi
 # 1. Zero Microsoft ISOs or extracted XP binaries (excluding upstream LGPL Wine stubs in wine-install/)
 if find "$MNT" -path "$MNT/opt/rgds-xp/win4wine/.local/wine-install" -prune -o \
     \( -iname "*.iso" -o -iname "ntoskrnl.exe" -o -iname "winntbbu.dll" -o -iname "title.wma" -o -iname "xp-explorer.exe" \) -print | grep -q .; then
@@ -424,6 +465,13 @@ fi
 [ "$(cat "$MNT/var/lib/rgds-setup/state" 2>/dev/null)" = "stage1" ] || { echo "AUDIT FAIL: state != stage1" >&2; BAD=1; }
 [ -f "$MNT/usr/share/plymouth/themes/rgds-ntldr/rgds-ntldr.plymouth" ] || { echo "AUDIT FAIL: rgds-ntldr missing" >&2; BAD=1; }
 [ -f "$MNT/opt/rgds-xp/win4wine/.local/bridge/xp-greeter" ] || { echo "AUDIT FAIL: prebuilt xp-greeter missing" >&2; BAD=1; }
+
+if [ "$OS_MODE" = "xp" ] && [ ! -x "$MNT/opt/rgds/mupen64plus/bin/mupen64plus" ]; then
+    echo "AUDIT FAIL: Mupen64Plus missing" >&2; BAD=1
+fi
+if [ "$OS_MODE" = "xp" ] && [ ! -x "$MNT/opt/rgds/dsperate/dsperate" ]; then
+    echo "AUDIT FAIL: DSperate missing" >&2; BAD=1
+fi
 
 if [ "$BAD" -ne 0 ]; then
     exit 1

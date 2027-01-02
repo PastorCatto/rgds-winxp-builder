@@ -31,7 +31,7 @@ RESOLV_BAK=""
 cleanup() {
     set +e
     sync
-    if [ -n "$RESOLV_BAK" ] && [ -e "$RESOLV_BAK" ]; then
+    if [ -n "$RESOLV_BAK" ] && { [ -e "$RESOLV_BAK" ] || [ -L "$RESOLV_BAK" ]; }; then
         mv "$RESOLV_BAK" "$MNT/etc/resolv.conf"
     fi
     rm -f "$MNT/usr/bin/qemu-aarch64-static"

@@ -25,6 +25,16 @@ sound_playing() {
     grep -qs RUNNING /proc/asound/card*/pcm*p/sub*/status
 }
 
+# A game on the controller: its presses do not count as activity here. Every
+# emulator run holds a lock, named for the process that took it.
+game_running() {
+    for lock in /run/rgds-gamepad-locks/*.lock; do
+        pid=${lock##*/}
+        [ -e "$lock" ] && [ -d "/proc/${pid%.lock}" ] && return 0
+    done
+    return 1
+}
+
 case "${1:-}" in
 off)
     # Not while something plays (a video, a game), nor while hidden: looked at
@@ -35,7 +45,7 @@ off)
         while :; do
             if ! shown; then
                 hidden=yes; sleep 10
-            elif sound_playing; then
+            elif sound_playing || game_running; then
                 sleep 30
             elif [ -n "$hidden" ]; then
                 hidden=; sleep "$(idle_seconds)"

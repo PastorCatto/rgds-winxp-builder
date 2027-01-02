@@ -1,0 +1,4 @@
+LIBRARY rgds-menu.dll
+EXPORTS
+    DllGetClassObject PRIVATE
+    DllCanUnloadNow PRIVATE
