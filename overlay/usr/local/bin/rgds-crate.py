@@ -22,6 +22,8 @@ import time
 import zipfile
 import zlib
 
+import rgds_crate_art as art
+import rgds_crate_steam as steam
 import rgds_handheld as hw
 from rgds_handheld import pygame
 
@@ -381,7 +383,7 @@ class Panel:
         os.environ["SDL_X11_FORCE_OVERRIDE_REDIRECT"] = "1"     # covers the taskbar too
         pygame.display.init()
         pygame.display.set_caption("Crate controls")
-        self.ui = hw.Canvas(pygame.display.set_mode((640, 480), pygame.NOFRAME))
+        self.ui = steam.Canvas(pygame.display.set_mode((640, 480), pygame.NOFRAME))
         self.readout = hw.Readout()
         self.message, self.quit_armed, self.quit_asked = "", 0, 0
         self.dark = False
@@ -412,37 +414,33 @@ class Panel:
     def draw(self):
         ui, r = self.ui, self.readout
         ui.start()
-        for y in range(30):
-            pygame.draw.line(ui.surface, (30 + y, 90 + y * 3, 210), (0, y), (639, y))
         platform = PLATFORMS[self.game.platform][0]
-        ui.text(10, 15, f"{self.game.title}  -  {platform}  -  {NAMES[self.running.emulator]}",
-                hw.WHITE, 13, True, width=620)
+        ui.title_bar(f"{self.game.title}  -  {platform}  -  {NAMES[self.running.emulator]}")
         for index, (label, action) in enumerate((("Save state", "save"), ("Load state", "load"),
                                                  ("Screenshot", "screenshot"), ("Quit game", "quit"))):
             if action == "quit" and self.quit_armed:
                 label = "Tap to confirm"
-            ui.button((10 + index * 156, 40, 148, 52), label, "send", action,
-                      hw.ORANGE if action == "quit" else hw.PANEL, size=14)
-        ui.graph((10, 104, 308, 100), "CPU", f"{r.sensors.cpu_ghz():.2f} GHz  {r.load:.0%}", r.cpu)
-        ui.graph((322, 104, 308, 100), "GPU speed", f"{r.sensors.gpu_mhz()} MHz", r.gpu)
+            ui.button((10 + index * 156, 34, 148, 50), label, "send", action,
+                      colour=steam.GOLD if action == "quit" else steam.TEXT, size=14, bold=True)
+        ui.graph((10, 94, 308, 106), "CPU", f"{r.sensors.cpu_ghz():.2f} GHz  {r.load:.0%}", r.cpu)
+        ui.graph((322, 94, 308, 106), "GPU speed", f"{r.sensors.gpu_mhz()} MHz", r.gpu)
         cards = (("CPU temp", f"{r.temps.get('cpu', 0)} °C"), ("GPU temp", f"{r.temps.get('gpu', 0)} °C"),
                  ("RAM free", f"{r.available / 1024:.1f} GB"), ("Battery", f"{r.battery}%"))
         for index, (label, value) in enumerate(cards):
             x = 10 + index * 156
-            pygame.draw.rect(ui.surface, hw.PANEL, (x, 214, 148, 50), border_radius=4)
-            pygame.draw.rect(ui.surface, hw.EDGE, (x, 214, 148, 50), 1, border_radius=4)
-            ui.text(x + 74, 227, label, hw.MUTED, 11, anchor="center")
-            ui.text(x + 74, 248, value, hw.INK, 15, True, "center")
-        ui.slider(20, 292, 600, "Top screen", hw.brightness("top"), "top")
-        ui.slider(20, 334, 600, "Bottom screen", hw.brightness("bottom"), "bottom")
-        ui.slider(20, 376, 600, "Volume", r.volume, "volume")
+            ui.bevel((x, 208, 148, 50), steam.DARK, inset=True)
+            ui.text(x + 74, 222, label, steam.DIM, 11, anchor="center")
+            ui.text(x + 74, 243, value, steam.TEXT, 15, True, "center")
+        ui.slider(20, 286, 600, "Top screen", hw.brightness("top"), "top")
+        ui.slider(20, 328, 600, "Bottom screen", hw.brightness("bottom"), "bottom")
+        ui.slider(20, 370, 600, "Volume", r.volume, "volume")
         current = hw.cpu_mode()
         for index, (mode, label) in enumerate(hw.MODES):
             ui.button((10 + index * 156, 404, 148, 38), label, "cpu", mode,
-                      hw.ORANGE if mode == current else hw.PANEL)
+                      fill=steam.SELECT if mode == current else None)
         ui.button((478, 404, 152, 38), "Screen off", "dark")
-        ui.text(320, 462, self.message or "Screen off: tap this screen to bring the controls back",
-                hw.MUTED, 11, anchor="center")
+        ui.text(320, 463, self.message or "Screen off: tap this screen to bring the controls back",
+                steam.DIM, 11, anchor="center")
 
     def act(self, action, value):
         if action == "send":
@@ -521,7 +519,7 @@ def duration(seconds):
 
 
 class Library:
-    ROWS, ROW_H = 11, 28
+    ROWS, ROW_H = 11, 27
 
     def __init__(self, settings):
         self.settings = settings
@@ -529,12 +527,20 @@ class Library:
         self.dialog = None          # (emulator, layout) while Properties is open
         self.message = ""
         self.ui = None
+        self.fetcher = None                 # cover art; none while only drawing a picture
+        self.pictures = {}                  # (file, size) -> scaled cover
         self.rescan()
 
     def rescan(self):
         self.games = scan()
         self.played = load_json(PLAYED)
         self.selected = min(self.selected, max(0, len(self.games) - 1))
+        self.pictures = {}
+        self.want_covers()
+
+    def want_covers(self):
+        if self.fetcher and self.settings.data.get("covers", True):
+            self.fetcher.want(self.games)
 
     @property
     def game(self):
@@ -547,113 +553,145 @@ class Library:
     def draw(self):
         ui = self.ui
         ui.start()
-        ui.tabs(8, ("My Games", "Platforms"), self.tab)
+        ui.bevel((8, 32, 616, 342))                    # the page the tabs stand on
+        ui.tabs(6, ("My games", "Platforms"), self.tab)
         (self.draw_games, self.draw_platforms)[self.tab]()
-        count = len(self.games)
-        ui.text(12, 404, self.message or f"{count} game{'' if count == 1 else 's'}  -  ~/ROMs",
-                hw.MUTED, 11, width=610)
         if self.dialog and self.game:
             self.draw_properties()
 
-    def cover(self, game, box):
-        box = pygame.Rect(box)
-        art = os.path.join(os.path.dirname(game.path), "media", game.name + ".png")
-        if os.path.isfile(art):
+    def status(self):
+        if self.message:
+            return self.message
+        if self.fetcher and self.fetcher.waiting:
+            return f"Getting cover art, {len(self.fetcher.waiting)} to go..."
+        if self.fetcher and self.fetcher.offline:
+            return "No cover art: the server did not answer."
+        count = len(self.games)
+        return f"{count} game{'' if count == 1 else 's'} in ~/ROMs"
+
+    def picture(self, path, size):
+        """The cover scaled to fit, or None."""
+        if (path, size) not in self.pictures:
+            if not os.path.isfile(path):
+                return None                             # it may still arrive
             try:
-                image = pygame.image.load(art)
-                scale = min(box.w / image.get_width(), box.h / image.get_height())
-                image = pygame.transform.smoothscale(
-                    image, (int(image.get_width() * scale), int(image.get_height() * scale)))
-                self.ui.surface.blit(image, image.get_rect(center=box.center))
-                return
-            except pygame.error:
-                pass
-        hue = zlib.crc32(game.title.encode()) % 360 / 360
-        colour = [int(v * 255) for v in colorsys.hsv_to_rgb(hue, 0.6, 0.6)]
-        pygame.draw.rect(self.ui.surface, colour, box)
-        for stripe in range(1, 6):
-            pygame.draw.line(self.ui.surface, [min(255, c + 36) for c in colour],
-                             (box.x, box.y + stripe * box.h // 9),
-                             (box.right - 1, box.y + stripe * box.h // 14), 3)
-        pygame.draw.rect(self.ui.surface, hw.PANEL, (box.x, box.bottom - 32, box.w, 22))
-        self.ui.text(box.centerx, box.bottom - 21, game.title, size=12, bold=True,
-                     anchor="center", width=box.w - 8)
-        pygame.draw.rect(self.ui.surface, hw.EDGE, box, 1)
+                image = pygame.image.load(path)
+                scale = min(size[0] / image.get_width(), size[1] / image.get_height())
+                self.pictures[path, size] = pygame.transform.smoothscale(
+                    image.convert(), (int(image.get_width() * scale), int(image.get_height() * scale)))
+            except (pygame.error, ValueError):
+                self.pictures[path, size] = None
+        return self.pictures[path, size]
+
+    def cover(self, game, box):
+        ui, box = self.ui, pygame.Rect(box)
+        ui.bevel(box, steam.DEEP, inset=True)
+        image = self.picture(art.picture_of(game), (box.w - 4, box.h - 4))
+        if image:
+            ui.surface.blit(image, image.get_rect(center=box.center))
+            return
+        ui.surface.set_clip(box.inflate(-4, -4))
+        for stripe in range(-1, 9):
+            pygame.draw.line(ui.surface, steam.DARK, (box.x, box.y + 24 + stripe * 20),
+                             (box.right, box.y + 4 + stripe * 20), 5)
+        ui.surface.set_clip(None)
+        lines = ui.wrap(game.title, box.w - 16, 12, True, lines=3)
+        top = box.centery - len(lines) * 9
+        ui.bevel((box.x + 2, top - 4, box.w - 4, len(lines) * 18 + 8))
+        for row, line in enumerate(lines):
+            ui.text(box.centerx, top + 9 + row * 18, line, steam.TEXT, 12, True, "center", box.w - 12)
 
     def draw_games(self):
         ui = self.ui
-        pygame.draw.rect(ui.surface, hw.PANEL, (8, 44, 436, 346))
-        for x, name in ((16, "Title"), (300, "System"), (356, "Played")):
-            ui.text(x, 58, name, hw.BLUE, 12, True)
-        pygame.draw.line(ui.surface, hw.EDGE, (8, 72), (443, 72))
+        ui.bevel((16, 40, 430, 326), steam.DARK, inset=True)
+        ui.header(17, 41, (("Games", 290), ("System", 58), ("Played", 50)))
         if not self.games:
             for row, line in enumerate(("No games yet.", "",
                                         "Put them in a folder under ~/ROMs:",
                                         "NDS, N64, GBA, GBC, GB, SNES, NES, Genesis",
-                                        "then tap Rescan.")):
-                ui.text(226, 150 + row * 24, line, hw.MUTED, 13, anchor="center")
+                                        "then press Rescan.")):
+                ui.text(216, 140 + row * 24, line, steam.DIM, 13, anchor="center")
         for row, index in enumerate(range(self.first, min(len(self.games), self.first + self.ROWS))):
-            game, y = self.games[index], 74 + row * self.ROW_H
+            game, y = self.games[index], 64 + row * self.ROW_H
             chosen = index == self.selected
             if chosen:
-                pygame.draw.rect(ui.surface, hw.SELECT, (9, y, 400, self.ROW_H))
-            ink = hw.WHITE if chosen else hw.INK
-            ui.text(16, y + 14, game.title, ink, width=278)
-            ui.text(300, y + 14, SHORT[game.platform], ink, 11, width=52)
-            ui.text(356, y + 14, duration(self.played.get(game.path, {}).get("seconds")), ink, 11)
-            ui.hit((9, y, 400, self.ROW_H), "game", index)
-        ui.button((412, 76, 29, 150), "▲", "page", -1)
-        ui.button((412, 232, 29, 150), "▼", "page", 1)
-        pygame.draw.rect(ui.surface, hw.EDGE, (8, 44, 436, 346), 1)
+                ui.surface.fill(steam.SELECT, (17, y, 398, self.ROW_H))
+            ink = steam.WHITE if chosen else steam.TEXT
+            ui.text(24, y + 13, game.title, ink, width=282)
+            ui.text(314, y + 13, SHORT[game.platform], ink, 12, width=52)
+            ui.text(372, y + 13, duration(self.played.get(game.path, {}).get("seconds")), ink, 12)
+            ui.hit((17, y, 398, self.ROW_H), "game", index)
+        self.scrollbar(415, 63, 302)
         if self.game:
-            self.cover(self.game, (468, 44, 140, 168))
-            ui.text(538, 228, self.game.title, size=13, bold=True, anchor="center", width=172)
+            self.cover(self.game, (458, 40, 158, 190))
+            y = 248
+            for line in ui.wrap(self.game.title, 160, 13, True):
+                ui.text(458, y, line, steam.GOLD, 13, True, width=160)
+                y += 18
             emulator = self.settings.emulator(self.game)
-            ui.text(538, 248, NAMES.get(emulator, "No emulator installed"), hw.MUTED, 11,
-                    anchor="center", width=176)
-            ui.button((452, 264, 172, 46), "PLAY", "play", fill=hw.ORANGE, size=18)
-            ui.button((452, 318, 172, 32), "Properties...", "menu", self.selected)
-        ui.button((452, 356, 172, 32), "Rescan", "rescan")
+            played = duration(self.played.get(self.game.path, {}).get("seconds"))
+            ui.text(458, y + 2, PLATFORMS[self.game.platform][0], size=12, width=164)
+            ui.text(458, y + 20, NAMES.get(emulator, "No emulator installed"), steam.DIM, 12, width=164)
+            ui.text(458, y + 38, "Not played yet" if played == "-" else f"Played: {played}",
+                    steam.DIM, 12)
+        lines = ui.wrap(self.status(), 246, 11)
+        for row, line in enumerate(lines):
+            ui.text(10, 396 - (len(lines) - 1) * 8 + row * 16, line, steam.DIM, 11, width=250)
+        if self.game:
+            ui.button((266, 380, 140, 32), "Launch game", "play", colour=steam.GOLD, size=14, bold=True)
+            ui.button((412, 380, 104, 32), "Properties", "menu", self.selected)
+        ui.button((520, 380, 104, 32), "Rescan", "rescan")
+
+    def scrollbar(self, x, y, height):
+        ui = self.ui
+        ui.bevel((x, y, 30, height), steam.DEEP, inset=True)
+        for top, action, points in ((y, -1, ((15, 12), (9, 19), (21, 19))),
+                                    (y + height - 32, 1, ((15, 20), (9, 13), (21, 13)))):
+            ui.bevel((x, top, 30, 32))
+            pygame.draw.polygon(ui.surface, steam.TEXT, [(x + px, top + py) for px, py in points])
+            ui.hit((x, top, 30, 32), "page", action)
+        track, hidden = height - 66, max(0, len(self.games) - self.ROWS)
+        thumb = track if not hidden else max(30, track * self.ROWS // len(self.games))
+        ui.bevel((x, y + 33 + (track - thumb) * self.first // max(1, hidden), 30, thumb))
 
     def draw_platforms(self):
         ui = self.ui
-        for x, name in ((16, "Platform"), (210, "Emulator"), (484, "State")):
-            ui.text(x, 54, name, hw.BLUE, 12, True)
+        ui.bevel((16, 40, 600, 326), steam.DARK, inset=True)
+        ui.header(17, 41, (("Platform", 186), ("Emulator", 288), ("State", 124)))
         for row, (key, (name, _, _, emulators, _)) in enumerate(PLATFORMS.items()):
-            y = 68 + row * 40
-            pygame.draw.rect(ui.surface, hw.PANEL, (8, y, 616, 38))
-            ui.text(16, y + 19, name, size=13, bold=True)
+            y = 66 + row * 37
+            ui.text(24, y + 16, name, size=13, bold=True)
             ready = [e for e in emulators if installed(e)]
             wanted = self.settings.data["platforms"].get(key)
             current = wanted if wanted in ready else (ready[0] if ready else emulators[0])
-            ui.button((204, y + 4, 260, 30), NAMES[current], "platform", key)
-            pygame.draw.rect(ui.surface, hw.GREEN if ready else hw.ORANGE, (484, y + 14, 10, 10))
-            ui.text(500, y + 19, "Ready" if ready else "Not installed")
+            ui.button((206, y + 2, 276, 30), NAMES[current], "platform", key)
+            ui.surface.fill(steam.GREEN if ready else steam.GOLD, (498, y + 13, 8, 8))
+            ui.text(514, y + 17, "Ready" if ready else "Not installed", size=12)
+        ui.text(10, 396, "Tap an emulator to change it.", steam.DIM, 11)
+        covers = "on" if self.settings.data.get("covers", True) else "off"
+        ui.button((370, 380, 146, 32), f"Cover art: {covers}", "covers")
+        ui.button((520, 380, 104, 32), "Close", "close")
 
     def draw_properties(self):
         ui, game = self.ui, self.game
         emulator, layout = self.dialog
-        shade = pygame.Surface(SIZE, pygame.SRCALPHA)
-        shade.fill((0, 0, 0, 110))
-        ui.surface.blit(shade, (0, 0))
         ui.hits = []                        # only the dialog takes taps now
-        box = pygame.Rect(76, 48, 480, 320)
-        pygame.draw.rect(ui.surface, hw.FACE, box)
-        pygame.draw.rect(ui.surface, hw.BLUE, (box.x, box.y, box.w, 28))
-        ui.text(box.x + 10, box.y + 14, f"{game.title} - Properties", hw.WHITE, 13, True, width=460)
-        ui.text(box.x + 20, box.y + 50, "Play with:", hw.BLUE, 13, True)
-        y = box.y + 78
-        for choice in PLATFORMS[game.platform][3]:
-            label = NAMES[choice] + ("" if installed(choice) else "  (not installed)")
-            ui.radio(box.x + 28, y, label, choice == emulator, "emulator", choice)
-            y += 30
-        ui.text(box.x + 20, box.y + 178, "Screen layout:", hw.BLUE, 13, True)
-        y = box.y + 206
-        for choice in PLATFORMS[game.platform][4]:
-            ui.radio(box.x + 28, y, LAYOUTS[choice], choice == layout, "layout", choice)
-            y += 30
-        ui.button((box.right - 196, box.bottom - 44, 86, 30), "OK", "ok")
-        ui.button((box.right - 100, box.bottom - 44, 86, 30), "Cancel", "cancel")
+        box = pygame.Rect(78, 22, 476, 372)
+        ui.xp_frame(box, f"{game.title} Properties", "cancel")
+        ui.bevel((box.x + 12, box.y + 36, box.w - 24, 288))
+        y = box.y + 56
+        for title, choices, action, current in (
+                ("Play with:", PLATFORMS[game.platform][3], "emulator", emulator),
+                ("Screen layout:", PLATFORMS[game.platform][4], "layout", layout)):
+            ui.text(box.x + 28, y, title, steam.GOLD, 13, True)
+            for choice in choices:
+                y += 29
+                label = LAYOUTS[choice] if action == "layout" else (
+                    NAMES[choice] + ("" if installed(choice) else "  (not installed)"))
+                ui.radio(box.x + 32, y, label, choice == current, action, choice)
+            y += 44
+        ui.button((box.right - 200, box.bottom - 40, 90, 32), "OK", "ok", colour=steam.GOLD, bold=True)
+        ui.button((box.right - 102, box.bottom - 40, 90, 32), "Cancel", "cancel")
 
     def act(self, action, value):
         """Returns "play" when the chosen game should start."""
@@ -667,7 +705,15 @@ class Library:
         elif action == "play":
             return "play"
         elif action == "rescan":
+            if self.fetcher:
+                self.fetcher.unknown.clear()        # ask the server again
             self.rescan()
+        elif action == "covers":
+            self.settings.data["covers"] = not self.settings.data.get("covers", True)
+            save_json(CONFIG, self.settings.data)
+            self.want_covers()
+        elif action == "close":
+            return "close"
         elif action == "menu":
             self.select(value)
             self.dialog = (self.settings.emulator(self.game), self.settings.layout(self.game))
@@ -696,14 +742,19 @@ class Library:
         pygame.display.set_caption("Crate")
         surface = pygame.display.set_mode(SIZE)
         pygame.key.set_repeat(350, 110)
-        self.ui = hw.Canvas(surface)
+        self.ui = steam.Canvas(surface)
+        self.pictures = {}
 
     def run(self):
         self.open_window()
+        self.fetcher = art.Fetcher()
+        self.want_covers()
         dirty = True
         keys = {pygame.K_UP: -1, pygame.K_DOWN: 1,
                 pygame.K_PAGEUP: -self.ROWS, pygame.K_PAGEDOWN: self.ROWS}
         while True:
+            if self.fetcher.changed:
+                self.fetcher.changed, dirty = False, True
             if dirty:
                 self.draw()
                 pygame.display.flip()
@@ -736,6 +787,8 @@ class Library:
                 if action:
                     wanted = self.act(*action) or wanted
                     dirty = True
+            if wanted == "close":
+                return 0
             if wanted == "play" and self.game:
                 self.message = play(self.game, self.settings)
                 self.rescan()
